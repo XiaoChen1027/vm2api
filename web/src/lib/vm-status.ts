@@ -247,14 +247,40 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
-/** 未完成第二步的 SIWC 槽不可调度，双授权完成后走普通 Codex 状态。 */
+function codexNeedsReauth(vm: Vm): boolean {
+  const cred = vm.health_verdict?.credential
+  if (vm.health_mode === 'enforce' && cred && cred.kind !== 'unknown') {
+    return (
+      cred.kind === 'revoked' ||
+      (cred.kind === 'needs_user_action' && cred.action === 'reauth')
+    )
+  }
+  const reason = vm.unschedulable_reason
+  return (
+    vmRevoked(vm) ||
+    parkedGrantDeath(vm) ||
+    (vm.has_token === false && !vm.has_refresh) ||
+    ticketExpiredDead(vm) ||
+    (reason
+      ? /^(oauth_|credential_|no_credential$)/.test(reason)
+      : vm.unavailable_reasons?.includes('auth_dead') === true)
+  )
+}
+
+/** 两套授权独立失效。尚未配对的槽不把第二步当作 OAuth 失效。 */
 export function siwcTone(vm: Vm | undefined): StatusTone | null {
-  if (!vm?.siwc || vm.use_siwc) return null
-  const [key, text, cls] =
-    vm.siwc.refresh_error === 'reauth_required'
-      ? (['bad', 'SIWC · 需重新授权', 'bad'] as const)
-      : (['off', 'SIWC · 待完成 Codex OAuth', 'off'] as const)
-  return { key, text, label: text, cls }
+  if (!vm?.siwc) return null
+  const siwc = vm.siwc.refresh_error === 'reauth_required'
+  const oauth = vm.use_siwc && codexNeedsReauth(vm)
+  if (siwc || oauth) {
+    const target = siwc && oauth ? 'SIWC\\OAuth' : siwc ? 'SIWC' : 'OAuth'
+    const text = '需重新授权 ' + target
+    const cls = vm.use_siwc && !oauth ? 'warn' : 'bad'
+    return { key: cls, cls, text, label: text }
+  }
+  if (vm.use_siwc) return null
+  const text = 'SIWC · 待完成 Codex OAuth'
+  return { key: 'off', cls: 'off', text, label: text }
 }
 
 function transportFailTone(): StatusTone {
@@ -265,7 +291,7 @@ export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
   // access token 一小时到期，用时再刷新；只有授权失效才算凭证坏了。
   if (pendingCodex(vm))
     return vm.siwc?.refresh_error === 'reauth_required'
-      ? { cls: 'bad', key: 'bad', text: '需重新授权', ms: null }
+      ? { cls: 'bad', key: 'bad', text: '需重新授权 SIWC', ms: null }
       : { cls: 'ok', key: 'ok', text: '有效', ms: null }
   if (!vm.has_token)
     return { cls: 'none', key: 'none', text: '无凭证', ms: null }
@@ -566,7 +592,8 @@ function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
 
 export function accountStatus(vm: Vm | undefined): StatusTone {
   const siwc = siwcTone(vm)
-  if (siwc) return siwc
+  if (siwc && (siwc.cls !== 'warn' || availabilityStateOf(vm) === 'available'))
+    return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {
     const blocked = enforcedBlockedTone(vm, v)
@@ -1054,7 +1081,8 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
-  const siwc = siwcTone(vm)
+  // 配对后按 Codex 判断调度和额度，SIWC 单独失效只影响授权提示。
+  const siwc = pendingCodex(vm) ? siwcTone(vm) : null
   if (siwc) return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {

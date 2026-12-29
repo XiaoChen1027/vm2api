@@ -3409,6 +3409,36 @@ describe('状态、额度与占位', () => {
     expect(brief).toContain('已封禁')
   })
 
+  it('模型降级不会遮住双授权失效提示', () => {
+    const vm: Vm = {
+      id: 'vm-cx-reauth',
+      platform: 'openai',
+      use_siwc: true,
+      siwc: { refresh_error: 'reauth_required' },
+      has_token: true,
+      has_refresh: true,
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        restricted: true,
+      },
+    }
+    for (const view of [
+      <Brief key='brief' vms={[vm]} />,
+      <Table key='table' scope='gpt' vms={[vm]} />,
+      <MobileVmRows
+        key='mobile'
+        vms={[vm]}
+        showCode
+        openId={null}
+        onOpen={noop}
+      />,
+      <Drawer key='drawer' vm={vm} />,
+    ]) {
+      expect(textOf(html(view))).toContain('需重新授权 SIWC')
+    }
+  })
+
   it('always displays concrete unavailable reasons visibly in the scheduling column', () => {
     const unavailableClaude: Partial<Vm> = {
       id: 'vm-dead-01',

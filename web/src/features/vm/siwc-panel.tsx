@@ -134,13 +134,11 @@ export function SiwcPanel({
         <div className='space-y-2 rounded-md border px-3 py-2.5'>
           <StatusMark
             tone={
-              reauth
-                ? { key: 'bad', cls: 'bad', text: 'SIWC · 需重新授权' }
-                : (siwcTone(vm) ?? {
-                    key: 'ok',
-                    cls: 'ok',
-                    text: 'SIWC + Codex OAuth · 已完成双授权',
-                  })
+              siwcTone(vm) ?? {
+                key: 'ok',
+                cls: 'ok',
+                text: 'SIWC + Codex OAuth · 已完成双授权',
+              }
             }
             variant='pill'
           />

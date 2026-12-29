@@ -76,6 +76,16 @@ const ended = {
   ...signedIn,
   siwc: { ...signedIn.siwc, refresh_error: 'reauth_required' },
 } as Vm
+const paired: Vm = {
+  ...signedIn,
+  use_siwc: true,
+  has_token: true,
+  has_refresh: true,
+  schedulable: true,
+  schedule_state: 'on',
+  availability_state: 'available',
+  unschedulable_reason: null,
+}
 
 beforeEach(() => void vi.mocked(api).mockReset())
 
@@ -218,7 +228,7 @@ describe('SIWC 槽的标识', () => {
       expect(status(ended)).toMatchObject({ key: 'bad', cls: 'bad' })
     }
     expect(credentialStatus(signedIn).text).toBe('有效')
-    expect(credentialStatus(ended).text).toBe('需重新授权')
+    expect(credentialStatus(ended).text).toBe('需重新授权 SIWC')
     expect(credTypeLabel(credTypeOf(signedIn))).toBe('SIWC')
     expect(credTypeFromMode('siwc')).toBe('siwc')
     expect(credEndpointOf(signedIn)).toBe('siwc')
@@ -282,17 +292,7 @@ it('第二步只接受 Codex 完整回调，生成链接与换票都绑定 SIWC'
   })
 })
 
-it('双授权完成后恢复 Codex 调度与额度，SIWC 失效时单独提示', () => {
-  const paired = {
-    ...signedIn,
-    use_siwc: true,
-    has_token: true,
-    has_refresh: true,
-    schedulable: true,
-    schedule_state: 'on',
-    availability_state: 'available',
-    unschedulable_reason: null,
-  } as Vm
+it('双授权完成后恢复 Codex 调度与额度，SIWC 单独失效不影响 Codex', () => {
   expect(availabilityStateOf(paired)).toBe('available')
   expect(accountUsable(paired)).toBe(true)
   expect(vmSchedulableProps(paired)).toMatchObject({
@@ -306,13 +306,79 @@ it('双授权完成后恢复 Codex 调度与额度，SIWC 失效时单独提示'
   expect(html).toContain('重新授权 Codex OAuth')
   expect(html).not.toContain('继续 Codex OAuth')
   const failed = { ...paired, siwc: ended.siwc }
-  expect(render(<CodexCredentialPanel vm={failed} />)).toContain(
-    'SIWC · 需重新授权'
-  )
   expect(accountUsable(failed)).toBe(true)
-  expect(slotReason(failed, NOW)).toContain('SIWC 需重新授权')
+  expect(slotQuota(failed, NOW).kind).toBe('readings')
   expect(slotAction(failed)).toEqual({ kind: 'reauth', label: '重新授权 SIWC' })
   expect(render(<CodexCredentialPanel vm={failed} />)).toContain(
     '刷新 Codex OAuth'
   )
+})
+
+it.each([
+  [ended.siwc, undefined, '需重新授权 SIWC'],
+  [paired.siwc, 'oauth_revoked', '需重新授权 OAuth'],
+  [ended.siwc, 'oauth_revoked', '需重新授权 SIWC\\OAuth'],
+] as const)('列表、详情和授权面板一致显示 $2', (siwc, error, text) => {
+  const vm: Vm = {
+    ...paired,
+    siwc,
+    refresh_error: error,
+    schedule_state: error ? 'unschedulable' : 'on',
+    availability_state: error ? 'unavailable' : 'available',
+    unschedulable_reason: error,
+  }
+  expect(slotReason(vm, NOW)).toBe(text)
+  expect(accountStatus(vm).text).toBe(text)
+  expect(slotAction(vm).kind).toBe('reauth')
+  const html = render(<CodexCredentialPanel vm={vm} />)
+  expect(html).toContain(text)
+  expect(html).not.toContain('已完成双授权')
+})
+
+it.each([
+  { refresh_error: 'oauth_revoked' },
+  { unschedulable_reason: 'oauth_invalid_grant' },
+  { unavailable_reasons: ['auth_dead'] },
+  { has_token: false, has_refresh: false },
+])('已配对的 OAuth 失效时提示重新授权 %j', (state) => {
+  const vm = { ...paired, ...state }
+  expect(slotReason(vm, NOW)).toBe('需重新授权 OAuth')
+  expect(slotAction(vm)).toEqual({ kind: 'reauth', label: '重新授权 OAuth' })
+})
+
+it.each(['reauth', 'verify_account'])('区分健康检查要求的操作 %s', (action) => {
+  const vm: Vm = {
+    ...paired,
+    health_mode: 'enforce',
+    health_verdict: {
+      credential: { kind: 'needs_user_action', action },
+      capacity: [],
+      path: { kind: 'ok' },
+      schedulability: { kind: 'blocked' },
+      findings: [],
+    },
+  }
+  expect(slotReason(vm, NOW)).toBe(
+    action === 'reauth' ? '需重新授权 OAuth' : '需验证账号'
+  )
+})
+
+it('首次配对、临时刷新失败、可续期和代理故障均不算掉授权', () => {
+  for (const vm of [
+    signedIn,
+    { ...paired, siwc: { refresh_error: 'unavailable' as const } },
+    {
+      ...paired,
+      expires_at: '2020-01-01T00:00:00Z',
+      refresh_error: 'refresh_failed',
+    },
+    {
+      ...paired,
+      schedule_state: 'unschedulable' as const,
+      unschedulable_reason: 'proxy_required',
+    },
+  ]) {
+    expect(slotReason(vm, NOW)).not.toContain('需重新授权')
+    expect(render(<CodexCredentialPanel vm={vm} />)).not.toContain('需重新授权')
+  }
 })

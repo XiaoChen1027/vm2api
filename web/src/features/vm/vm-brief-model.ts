@@ -20,6 +20,7 @@ import {
   poolStatus,
   restrictionBadgeText,
   restrictionUntilOf,
+  siwcTone,
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
@@ -255,7 +256,7 @@ function isOccupied(vm: Vm): boolean {
 
 /** 受限只因为模型降智：调度侧没有别的限制原因。 */
 export function degradationOnly(vm: Vm): boolean {
-  if (!openAiDegradedState(vm)) return false
+  if (!openAiDegradedState(vm) || siwcTone(vm)) return false
   if (!isRestrictedSchedule(vm)) return true
   const reasons = vm.restrict_reasons ?? []
   return (
@@ -278,10 +279,13 @@ export function degradationSaysItAll(vm: Vm): boolean {
 
 /** 一句中文说明这台槽为什么是现在的状态。预热期间不管什么状态都带上预热进度。 */
 export function slotReason(vm: Vm, now: number): string {
-  const reason = stateReason(vm, now)
+  const siwc = siwcTone(vm)
+  const reason = siwc?.text ?? stateReason(vm, now)
   const warmup = vm.warmup ? warmupPhaseLabel[vm.warmup.phase] : null
   if (!warmup) return reason
-  return vmListState(vm) === 'normal' ? warmup : `${reason} · ${warmup}`
+  return !siwc && vmListState(vm) === 'normal'
+    ? warmup
+    : `${reason} · ${warmup}`
 }
 
 function stateReason(vm: Vm, now: number): string {
@@ -331,13 +335,10 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
-    if (pendingCodex(vm)) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
   }
-  if (vm.use_siwc && vm.siwc?.refresh_error === 'reauth_required')
-    return 'SIWC 需重新授权，Codex OAuth 仍可用'
   const quota = slotQuota(vm, now)
   if (
     quota.kind === 'readings' &&
@@ -360,13 +361,16 @@ export type SlotAction =
 
 /** 这台槽眼下最该做的一步；没有就放调度开关。权限由界面判断。 */
 export function slotAction(vm: Vm): SlotAction {
+  if (vm.use_siwc && siwcTone(vm)) {
+    return {
+      kind: 'reauth',
+      label:
+        vm.siwc?.refresh_error === 'reauth_required'
+          ? '重新授权 SIWC'
+          : '重新授权 OAuth',
+    }
+  }
   const state = vmListState(vm)
-  if (
-    state === 'normal' &&
-    vm.use_siwc &&
-    vm.siwc?.refresh_error === 'reauth_required'
-  )
-    return { kind: 'reauth', label: '重新授权 SIWC' }
   if (state === 'normal') return { kind: 'switch' }
   if (state === 'restricted') {
     if (isOccupied(vm)) return { kind: 'occupancy', label: '查看占位' }

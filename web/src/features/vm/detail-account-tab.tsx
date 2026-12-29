@@ -22,7 +22,7 @@ import {
   vmHasAccount,
   pendingCodex,
 } from '@/lib/vm-kind'
-import { claudeTier, credExpiry } from '@/lib/vm-status'
+import { claudeTier, credExpiry, siwcTone } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -172,7 +172,10 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 {credType === 'none' ? '—' : credTypeLabel(credType)}
               </Field>
               <Field label='状态' compact>
-                <StatusMark tone={credExpiry(vm)} variant='pill' />
+                <StatusMark
+                  tone={siwcTone(vm) ?? credExpiry(vm)}
+                  variant='pill'
+                />
               </Field>
               {claudeTier(vm).key !== 'none' ? (
                 <Field label='套餐' compact>
