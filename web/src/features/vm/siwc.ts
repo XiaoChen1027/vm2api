@@ -5,6 +5,7 @@ export const SIWC_AGENT_NAME = 'vm2api'
 
 /** 一台槽的授权链接，10 分钟内有效。 */
 export type SiwcLink = {
+  step: 'siwc' | 'codex'
   vmId: string
   sessionId: string
   state: string
@@ -14,7 +15,8 @@ export type SiwcLink = {
 
 export async function generateSiwcLink(
   vmId: string,
-  agentName: string
+  agentName: string,
+  step: SiwcLink['step'] = 'siwc'
 ): Promise<SiwcLink> {
   const data = await api<{
     auth_url: string
@@ -23,13 +25,15 @@ export async function generateSiwcLink(
     expires_at: number
   }>(`/api/panel/vms/${encodeURIComponent(vmId)}/oauth/generate-auth-url`, {
     method: 'POST',
-    body: JSON.stringify({
-      flavor: 'siwc',
-      agent_name: agentName.trim() || SIWC_AGENT_NAME,
-    }),
+    body: JSON.stringify(
+      step === 'codex'
+        ? { flavor: 'codex', use_siwc: true }
+        : { flavor: 'siwc', agent_name: agentName.trim() || SIWC_AGENT_NAME }
+    ),
   })
   return {
     vmId,
+    step,
     sessionId: data.session_id,
     state: data.state,
     authUrl: data.auth_url,
@@ -46,7 +50,8 @@ export function exchangeSiwcCallback(link: SiwcLink, callbackUrl: string) {
       body: JSON.stringify({
         session_id: link.sessionId,
         code: callbackUrl.trim(),
-        flavor: 'siwc',
+        flavor: link.step,
+        ...(link.step === 'codex' && { use_siwc: true }),
       }),
     }
   )
@@ -68,10 +73,23 @@ export function matchSiwcCallbacks(
     .split(/\s+/)
     .filter(Boolean)
     .map((line) => {
-      const state = callbackState(line)
-      if (!state) return { text: line, issue: '不是完整的回调地址' }
+      const url = URL.canParse(line) ? new URL(line) : null
+      const state = url?.searchParams.get('state')
+      if (
+        !url ||
+        !state ||
+        !url.searchParams.get('code') ||
+        url.hash ||
+        url.searchParams.has('error') ||
+        url.searchParams.getAll('state').length !== 1 ||
+        url.searchParams.getAll('code').length !== 1
+      )
+        return { text: line, issue: '不是完整的回调地址' }
       const link = byState.get(state)
       if (!link) return { text: line, issue: '没有对应的授权链接' }
+      const host = link.step === 'codex' ? 'localhost' : '127.0.0.1'
+      if (url.origin + url.pathname !== `http://${host}:1455/auth/callback`)
+        return { text: line, issue: '不是完整的回调地址' }
       if (seen.has(state)) return { text: line, issue: '重复' }
       seen.add(state)
       if (link.expiresAt <= now)
@@ -80,17 +98,10 @@ export function matchSiwcCallbacks(
     })
 }
 
-function callbackState(line: string): string | null {
-  if (!URL.canParse(line)) return null
-  const url = new URL(line)
-  if (url.origin + url.pathname !== 'http://127.0.0.1:1455/auth/callback')
-    return null
-  return url.searchParams.get('state')
-}
-
 /** 批量列表里一台槽的状态。 */
 export type SiwcRow = {
   busy?: boolean
+  pendingCodex?: boolean
   done?: boolean
   link?: SiwcLink
   error?: string
@@ -110,12 +121,16 @@ export function submitSiwcCallbacks(
       let row: SiwcRow
       try {
         await exchangeSiwcCallback(link, text)
-        row = { done: true }
+        row = link.step === 'codex' ? { done: true } : { pendingCodex: true }
       } catch (error) {
         // 登录服务暂时不可用时授权码还没用掉；其他失败要重新生成链接。
         const reusable =
           error instanceof ApiError && error.code === 'siwc_unavailable'
-        row = { link: reusable ? link : undefined, error: errorText(error) }
+        row = {
+          pendingCodex: link.step === 'codex',
+          link: reusable ? link : undefined,
+          error: errorText(error),
+        }
       }
       onRow(link.vmId, row)
       return { ...row, text }

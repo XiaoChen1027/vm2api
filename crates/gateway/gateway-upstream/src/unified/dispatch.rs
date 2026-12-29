@@ -1080,19 +1080,31 @@ impl FailoverRunner {
                     )
                     .await?;
                 let direct_ws_cancel = crate::codex_ws::CancelToken::new();
-                let resp = self
-                    .codex_client()
-                    .dispatch_responses_in_place(
-                        vm,
-                        &mut envelope,
-                        codex_response_owner,
-                        codex_file_owner.as_ref(),
-                        false,
-                        fb_timeout,
-                        idle_timeout,
-                        Some(direct_ws_cancel.clone()),
-                    )
-                    .await?;
+                let resp = if crate::codex_uds::use_siwc_for_request(vm, &ctx.headers) {
+                    self.codex_client()
+                        .dispatch_siwc(
+                            vm,
+                            &mut envelope,
+                            codex_response_owner,
+                            codex_file_owner.as_ref(),
+                            fb_timeout,
+                            idle_timeout,
+                        )
+                        .await?
+                } else {
+                    self.codex_client()
+                        .dispatch_responses_in_place(
+                            vm,
+                            &mut envelope,
+                            codex_response_owner,
+                            codex_file_owner.as_ref(),
+                            false,
+                            fb_timeout,
+                            idle_timeout,
+                            Some(direct_ws_cancel.clone()),
+                        )
+                        .await?
+                };
                 attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),

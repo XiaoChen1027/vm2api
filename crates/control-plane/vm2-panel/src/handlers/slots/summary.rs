@@ -696,7 +696,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         has_refresh_presence(c)
     };
-    // ChatGPT sign-in metadata: onboarded but not a Codex credential, so `has_token` stays false.
+    // Presence flags describe Codex OAuth only, including on dual-authorized slots.
     let siwc = match at(cx, "siwc") {
         Some(s @ Value::Object(_)) if is_codex => s.clone(),
         _ => Value::Null,
@@ -859,7 +859,8 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         o.set("shm_profile", vm["shm_profile"].clone());
     }
     if siwc.is_object() {
-        o.set("siwc", siwc.clone());
+        o.set("siwc", siwc.clone())
+            .set("use_siwc", at(cx, "use_siwc") == Some(&Value::Bool(true)));
     }
     if let Some(b @ Value::Bool(_)) = vm.get("native_multisession") {
         o.set("native_multisession", b.clone());

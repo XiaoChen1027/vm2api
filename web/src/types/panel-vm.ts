@@ -760,8 +760,10 @@ export type Vm = {
   origin?: string | null
   email?: string
   status?: string
-  /** 用 ChatGPT 登录（SIWC）上号的账号。有它的槽不参与调度，`has_token` 恒为 false。 */
+  /** 用 ChatGPT 登录（SIWC）绑定的账号。双授权完成后同时存在 Codex OAuth。 */
   siwc?: VmSiwc | null
+  /** SIWC 与 Codex OAuth 已在同一槽完成绑定。 */
+  use_siwc?: boolean
   has_token?: boolean
   has_refresh?: boolean
   cred_status?: string | { text?: string; key?: string; tone?: string }

@@ -88,10 +88,10 @@ fn slot_identity(
     (email, plan, level as u8)
 }
 
-/// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
-/// the audio probe talks to.
+/// Audio probes require the outer Codex grant.
 fn is_audio_probe_slot(vm: &Value) -> bool {
-    vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
+    vm2_schedcfg::codex::is_codex_vm(vm)
+        && (vm["codex"]["use_siwc"] == true || !vm["codex"]["siwc"].is_object())
 }
 
 pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
@@ -1592,12 +1592,14 @@ mod slot_identity_tests {
     use vm2_slot::proxy_pool::Pool;
 
     #[test]
-    fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
+    fn the_audio_probe_requires_codex_oauth_after_siwc() {
         let gpt = json!({"id": "vm-c-01", "platform": "openai", "status": "running", "codex": {}});
         assert!(is_audio_probe_slot(&gpt));
         let mut siwc = gpt.clone();
         siwc["codex"]["siwc"] = json!({"subject": "user-1"});
         assert!(!is_audio_probe_slot(&siwc));
+        siwc["codex"]["use_siwc"] = json!(true);
+        assert!(is_audio_probe_slot(&siwc));
         assert!(!is_audio_probe_slot(&json!({"id": "vm-01"})));
     }
 

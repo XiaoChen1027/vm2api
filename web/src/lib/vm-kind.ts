@@ -154,6 +154,10 @@ export function vmHasAccount(vm?: Vm | null): boolean {
   return Boolean(vm?.has_token || vm?.siwc)
 }
 
+export function pendingCodex(vm?: Vm | null): boolean {
+  return Boolean(vm?.siwc && !vm.use_siwc)
+}
+
 /** `vm-01` / `vm-c-01` with only its creation number is unbound. A distinct display name stays visible. */
 export function slotNameLabel(vm?: {
   id?: string | null

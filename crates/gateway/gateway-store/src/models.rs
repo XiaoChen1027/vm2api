@@ -789,6 +789,9 @@ pub struct VmRuntimeRecord {
     pub kernel_socket: Option<PathBuf>,
     pub worker_token_file: Option<PathBuf>,
     pub credentials_file: Option<PathBuf>,
+    /// Both grants have been paired. Never publish either token to the runtime view.
+    #[serde(default)]
+    pub use_siwc: bool,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
     #[serde(default)]

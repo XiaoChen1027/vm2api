@@ -1,7 +1,7 @@
 import type { Vm, VmCodexCredits } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { fmtAgo } from '@/lib/format'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, pendingCodex } from '@/lib/vm-kind'
 
 /** Matches backend `CODEX_CREDITS_TTL_MS` in `scheduler-proto/src/config.rs`. */
 export const CODEX_CREDITS_TTL_MS = 10 * 60_000
@@ -83,7 +83,7 @@ function isUpstreamRateLimited(vm: Vm, now: number): boolean {
 }
 
 export function hasCodexQuota(vm: Vm) {
-  return !vm.gemini && !vm.siwc && isCodexVm(vm)
+  return !vm.gemini && !pendingCodex(vm) && isCodexVm(vm)
 }
 
 export function codexCreditSnapshot(vm: Vm) {

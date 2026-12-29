@@ -795,6 +795,7 @@ fn ws_local_codex_compaction_keeps_owner_and_replaces_only_implicit_history() {
         api_key_id: "key".into(),
         root_session_id: Some("chain".into()),
         codex_owner: Some(CodexResponseOwner {
+            use_siwc: false,
             node_key: "codex_vm:slot".into(),
             account_id: Some("account".into()),
             kernel_account: None,
@@ -1134,6 +1135,7 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
         api_key_id: "key-one".into(),
         root_session_id: Some("audio-home".into()),
         codex_owner: Some(CodexResponseOwner {
+            use_siwc: false,
             node_key: "codex_vm:b".into(),
             account_id: Some("workspace-one".into()),
             kernel_account: None,
@@ -1212,6 +1214,7 @@ fn ws_global_restore_replaces_local_chain_and_never_forwards_evicted_warmup() {
         api_key_id: "key".into(),
         root_session_id: Some(slot.into()),
         codex_owner: Some(CodexResponseOwner {
+            use_siwc: false,
             node_key: format!("codex_vm:{slot}").into(),
             account_id: Some(slot.into()),
             kernel_account: None,

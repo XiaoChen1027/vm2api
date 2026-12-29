@@ -253,24 +253,31 @@ pub(super) fn finalize_codex_credential_commit(
     }
     cx.rt
         .sync_slot_metadata(vm_id, email.as_deref(), email.is_none());
-    let cred_key =
-        derive_codex_credential_key(vm_id, chatgpt_account_id.as_deref(), email.as_deref(), body);
-    cx.rt
-        .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
-            slot_id: vm_id.to_owned(),
-            provider: "openai".into(),
-            credential_key: cred_key,
-            auth_method: "oauth".into(),
-            external_account_id: chatgpt_account_id.clone(),
-            email: email.clone(),
-            owner_user_id: opt_nonempty(latest_vm.get("owner_user_id")),
-            load_source: Some(load_source),
-            actor: Some(actor),
-            slot_code: ensured_code.or_else(|| opt_nonempty(latest_vm.get("slot_code"))),
-            healthy: latest_vm.get("schedulable") != Some(&json!(false)),
-        }));
-    let acct_for_cd = chatgpt_account_id.unwrap_or_else(|| vm_id.to_owned());
-    cx.rt.clear_auth_cooldowns(vm_id, &acct_for_cd);
+    // Only the Codex exchange installs a kernel grant and clears its cooldowns.
+    if data["source"] != "siwc" {
+        let cred_key = derive_codex_credential_key(
+            vm_id,
+            chatgpt_account_id.as_deref(),
+            email.as_deref(),
+            body,
+        );
+        cx.rt
+            .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
+                slot_id: vm_id.to_owned(),
+                provider: "openai".into(),
+                credential_key: cred_key,
+                auth_method: "oauth".into(),
+                external_account_id: chatgpt_account_id.clone(),
+                email: email.clone(),
+                owner_user_id: opt_nonempty(latest_vm.get("owner_user_id")),
+                load_source: Some(load_source),
+                actor: Some(actor),
+                slot_code: ensured_code.or_else(|| opt_nonempty(latest_vm.get("slot_code"))),
+                healthy: latest_vm.get("schedulable") != Some(&json!(false)),
+            }));
+        let acct_for_cd = chatgpt_account_id.unwrap_or_else(|| vm_id.to_owned());
+        cx.rt.clear_auth_cooldowns(vm_id, &acct_for_cd);
+    }
     cx.rt.invalidate_live_credentials();
 
     let tag = cx.rt.supplier_tag(vm_id);

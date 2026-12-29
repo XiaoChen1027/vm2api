@@ -35,6 +35,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
+mod siwc;
+pub use siwc::SiwcProvider;
+pub(crate) use siwc::use_siwc_for_request;
 mod slot_identity;
 pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
@@ -1177,6 +1180,7 @@ struct PooledUdsSender {
 }
 
 pub struct CodexUdsClient {
+    pub siwc: std::sync::OnceLock<Arc<dyn SiwcProvider>>,
     shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -1199,6 +1203,7 @@ impl CodexUdsClient {
         http_bridge: Arc<ApiDirectClient>,
     ) -> Self {
         Self {
+            siwc: Default::default(),
             shared_run_dir: None,
             project_root,
             fleet_store,

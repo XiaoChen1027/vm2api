@@ -8,8 +8,12 @@ import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
-import { isCodexVm, isHostRuntimeVm, vmHasAccount } from '@/lib/vm-kind'
-import { siwcTone } from '@/lib/vm-status'
+import {
+  isCodexVm,
+  isHostRuntimeVm,
+  vmHasAccount,
+  pendingCodex,
+} from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -366,21 +370,14 @@ export function OnboardFlow() {
   })
 
   const vms: Vm[] = dash.data?.vms || []
-  const empty = vms.filter((v) => !vmHasAccount(v))
+  const pendingSlots = vms.filter((v) => !vmHasAccount(v) || pendingCodex(v))
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
   const current = pinned || vms.find((v) => v.id === vmId) || null
   const activeId = pinned ? pinnedId : current ? vmId : ''
   const hasProxy = canImportOauth(current)
+  const authorized = vmHasAccount(current) && !pendingCodex(current)
 
-  const natural = pinned
-    ? 4
-    : !current
-      ? 1
-      : !hasProxy
-        ? 2
-        : vmHasAccount(current)
-          ? 4
-          : 3
+  const natural = pinned ? 4 : !current ? 1 : !hasProxy ? 2 : authorized ? 4 : 3
   const step = backTo != null && backTo < natural ? backTo : natural
 
   useEffect(() => {
@@ -388,13 +385,12 @@ export function OnboardFlow() {
   }, [natural, backTo])
 
   // 选中的槽被别处导入了凭证 / 被删了，就从选中态退出来。
-  // pinned 分支放行：换票成功的那一刻本槽正好会从 empty 里消失。
-  const stillEmpty =
-    !!vmId && vms.some((v) => v.id === vmId && !vmHasAccount(v))
+  // pinned 分支放行：换票成功的那一刻本槽正好会从 pendingSlots 里消失。
+  const stillPending = !!vmId && pendingSlots.some((v) => v.id === vmId)
   useEffect(() => {
     if (pinnedId) return
-    if (vmId && !stillEmpty) setVmId('')
-  }, [pinnedId, vmId, stillEmpty])
+    if (vmId && !stillPending) setVmId('')
+  }, [pinnedId, vmId, stillPending])
 
   const boot = useQuery(
     officialCcBootstrapQueryOptions(
@@ -494,7 +490,11 @@ export function OnboardFlow() {
   }
 
   function finishWithoutImport() {
-    toast.success('槽已就绪，可稍后导入账号')
+    toast.success(
+      pendingCodex(current)
+        ? 'SIWC 已保存，可稍后继续 Codex OAuth'
+        : '槽已就绪，可稍后导入账号'
+    )
     restart()
   }
 
@@ -528,9 +528,9 @@ export function OnboardFlow() {
       ? current.name || current.id
       : source === 'new'
         ? '新建一台'
-        : '从空槽里选',
+        : '从待授权槽位中选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
-    3: pinned || vmHasAccount(current) ? current?.email || '已导入' : null,
+    3: pinned || authorized ? current?.email || '已导入' : null,
     4: pinned
       ? isCodexVm(pinned) || credType !== 'oauth'
         ? running
@@ -569,7 +569,7 @@ export function OnboardFlow() {
               ? undefined
               : source === 'new'
                 ? '新建一台空槽：定平台与运行形态（GPT 默认宿主机服务，无需容器 / KVM）。账号在后面两步再接。'
-                : '只列出还没有账号的槽。'
+                : '可选择空槽，或继续已完成 SIWC 的槽位。'
           }
         >
           {current ? (
@@ -589,9 +589,9 @@ export function OnboardFlow() {
                     value: 'existing',
                     label: (
                       <span className='inline-flex items-center gap-1.5'>
-                        已有空槽
+                        待授权槽位
                         <span className='text-xs text-muted-foreground tabular-nums'>
-                          {empty.length}
+                          {pendingSlots.length}
                         </span>
                       </span>
                     ),
@@ -616,16 +616,16 @@ export function OnboardFlow() {
                   />
                   <CreateVmForm draft={draft} variant='flow' />
                 </>
-              ) : empty.length ? (
+              ) : pendingSlots.length ? (
                 <ChoiceTiles
-                  label='待导入的空槽'
+                  label='待授权槽位'
                   layout='list'
                   value={vmId}
                   onChange={(id) => {
                     setVmId(id)
                     setBackTo(null)
                   }}
-                  choices={empty.map((vm) => ({
+                  choices={pendingSlots.map((vm) => ({
                     value: vm.id,
                     title: (
                       <span className='inline-flex items-center gap-2'>
@@ -651,6 +651,7 @@ export function OnboardFlow() {
                           )
                         : null,
                       canImportOauth(vm) ? '已绑出口' : '未绑出口',
+                      pendingCodex(vm) ? 'SIWC · 待完成 Codex OAuth' : null,
                     ]
                       .filter(Boolean)
                       .join(' · '),
@@ -658,7 +659,7 @@ export function OnboardFlow() {
                 />
               ) : (
                 <div className='rounded-lg border border-dashed px-4 py-6 text-center'>
-                  <p className='text-sm'>没有空槽</p>
+                  <p className='text-sm'>没有待授权的槽位</p>
                   <p className='mt-1 text-xs text-muted-foreground'>
                     每台槽都已有账号。新建一台，或在虚拟机页卸下某台的凭证。
                   </p>
@@ -697,13 +698,13 @@ export function OnboardFlow() {
         <Step
           n={3}
           step={step}
-          done={!!pinned || vmHasAccount(current)}
+          done={!!pinned || authorized}
           title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
           lead={
             !current || !hasProxy
               ? '出口绑好后在这里换票：Cookie、授权链接或官方 Claude Code。'
               : isCodexVm(current)
-                ? 'Codex OAuth、账号文件（auth.json），或用 ChatGPT 登录（SIWC）。不要用 Setup Token / Console Key。'
+                ? 'Codex OAuth、账号文件（auth.json），或先完成 SIWC 再用同一账号授权 Codex OAuth。不要用 Setup Token / Console Key。'
                 : 'Cookie、授权链接或官方 Claude Code，都经刚绑的出口。成功后留在本页看初装。'
           }
         >
@@ -716,7 +717,9 @@ export function OnboardFlow() {
                 }
               />
               <Button size='sm' variant='ghost' onClick={finishWithoutImport}>
-                先到这里，稍后导入账号
+                {pendingCodex(current)
+                  ? '稍后继续 Codex OAuth'
+                  : '先到这里，稍后导入账号'}
               </Button>
             </div>
           ) : null}
@@ -763,11 +766,7 @@ export function OnboardFlow() {
                 </div>
               </div>
 
-              {pinned.siwc ? (
-                <p className='text-xs text-muted-foreground'>
-                  {siwcTone(pinned)?.text}
-                </p>
-              ) : isCodexVm(pinned) ? (
+              {isCodexVm(pinned) ? (
                 <p className='text-xs text-muted-foreground'>
                   {isHostRuntimeVm(pinned)
                     ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'

@@ -392,11 +392,10 @@ pub fn keeps_exit_released_marker(vm: &JsObject) -> bool {
         })
 }
 
-/// Drop `unschedulable`. A SIWC slot has no Codex credential to serve with, so whatever marker is
-/// lifted (start failure, missing exit, operator switch) it falls back to `no_credential`.
+/// A pending SIWC sign-in still needs Codex OAuth, even after another marker is lifted.
 fn remove_unschedulable(vm: &mut JsObject, now_ms: i64) {
     let kept = str_or_empty(vm.get("unschedulable").and_then(|u| u.get("reason")));
-    if !crate::siwc::is_siwc_slot(vm) {
+    if !crate::siwc::pending_codex(vm) {
         vm.remove("unschedulable");
     } else if kept != "no_credential" {
         let mut u = JsObject::new();

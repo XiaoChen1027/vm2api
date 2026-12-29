@@ -130,19 +130,20 @@ Leader 的 `codex-credential-keepalive` 任务独立于额度探测运行，复�
 
 ## SIWC：GPT 槽用 ChatGPT 登录
 
-GPT 槽除了 Codex OAuth 和账号文件，还可以用 ChatGPT 登录（Sign in with ChatGPT，SIWC）。这种 token 只对 `https://api.openai.com/v1` 有效，不能用于 Codex 后端，所以目前**只上号、不参与调度**，也不支持导入 SIWC 账号文件。
+在已绑定出口的空 GPT 槽选择「SIWC 双授权」，按顺序使用**同一个 ChatGPT 账号**完成两次授权。已有 SIWC 的槽可直接继续第 2 步，无需清除凭证。
 
-**上号**：面板生成链接 → 在自己的浏览器里登录并同意 → 浏览器跳到打不开的 `127.0.0.1:1455` 页面 → 把地址栏里的完整地址粘贴回来。「导入 → SIWC 批量」可以给多台空槽各生成一条链接，回调地址一起粘贴，按 `state` 对应到槽位，一台失败不影响其他台。
+1. 生成 SIWC 授权链接，登录并允许使用 ChatGPT 套餐。浏览器跳转后，粘贴以 `http://127.0.0.1:1455/auth/callback` 开头的完整地址。此时槽位仍为 `no_credential`，暂不调度或探测额度。
+2. 点击「继续 Codex OAuth」，用同一账号登录，粘贴以 `http://localhost:1455/auth/callback` 开头的完整地址。系统核对槽位、会话和账号后保存 Codex 凭证，按正常 Codex 规则参与调度。若第二步失败，第一步的凭证仍保留。
 
-- 首次授权使用公共客户端 `dynamic_agent_client`，回调会返回分配给本机的 `client_id`；重新授权沿用已保存的 `client_id`，而且必须是同一个 ChatGPT 账号。
-- 先取 OpenAI 的签名公钥，再提交授权码。ID token 校验签名（RS256）、签发方、受众、有效期和 `nonce`，授权范围必须包含 `chatgpt.tokens.use.direct`，有一项不符就不保存。
-- 所有请求都走该槽绑定的出口，没有出口就报错，不走宿主机网络。
+两个回调页面都可能无法打开，复制地址栏内容即可。「导入 → SIWC 批量」支持空槽和待完成第二步的槽。两种回调可一起粘贴，系统按 `state` 逐台匹配、提交。
 
-**存储**：token 只写在 `vms/<id>/siwc-credentials.json`（`0600`，原子替换）。`vm.json` 和数据库只有 `codex.siwc` 里的账号信息，不含 token。安装标识在 `data/siwc-host-id`，首次使用时生成，请随 `data/` 一起备份。
+首次 SIWC 授权使用 `dynamic_agent_client`，回调返回分配给本机的 `client_id`。重新授权沿用该标识和账号。服务端先获取签名公钥，再提交授权码，校验 ID token 的签名、签发方、受众、有效期和 `nonce`，并检查 `chatgpt.tokens.use.direct` 权限。
 
-**刷新**：access token 有效期约 1 小时，refresh token 30 天，每次刷新都会换新。每天检查一次，距上次刷新满 7 天的自动刷新；也可以在面板手动刷新。`earliest_refresh_at` 之前不刷新。网络错误和 5xx 保留原凭证，下次检查再试；OpenAI 明确拒绝时标记「需重新授权」，不再自动刷新。
+**请求分流**按客户端的 User-Agent 判断。Codex Desktop、CLI、TUI、exec、ACP 继续通过 Codex 内核使用 Codex OAuth，额度和音频探测也使用 Codex 凭证。其他兼容生成请求经槽位出口使用 SIWC 访问 `https://api.openai.com/v1/responses`。续聊沿用原通道，两套凭证不会相互替代。
 
-**一槽一号**：已用 SIWC 上号的槽，导入 Codex 凭证或槽位包会返回 409，要先清除凭证。清除凭证和「重建新特征」会删除凭证文件与账号信息，「保留原数据重建」两者都保留。这些操作只影响本机，要断开授权请到 ChatGPT 设置里操作。
+**存储和清除**沿用槽位下的 `siwc-credentials.json` 和 `codex-credentials.json`。面板仅展示授权元数据，`codex.use_siwc` 为真表示已配对。安装标识保存在 `data/siwc-host-id`，请随 `data/` 一起备份。已有 SIWC 的槽不能直接导入 Codex 凭证或槽位包，也不支持导入 SIWC 账号文件。清除凭证和「重建新特征」会移除本槽两套凭证，「保留原数据重建」会保留两套凭证。断开远端授权请到 ChatGPT 设置中操作。
+
+**两套凭证独立刷新**。Codex 沿用上面的自动续期规则。SIWC 通常在请求到来且距到期不足 5 分钟时刷新，短有效期凭证会延后刷新。收到 401 时最多换票重试一次。每日巡检会刷新满 7 天未轮换的 SIWC 凭证，所有 SIWC 刷新都遵守 `earliest_refresh_at`。网络错误或 5xx 会保留原凭证。SIWC 授权明确失效时，面板提示重新授权，已有 Codex 凭证仍保留。手动刷新已配对槽时会分别尝试两套凭证。
 
 ## 官方 Claude Code 初装
 

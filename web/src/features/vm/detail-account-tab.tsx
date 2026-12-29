@@ -20,6 +20,7 @@ import {
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
   vmHasAccount,
+  pendingCodex,
 } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
@@ -226,10 +227,12 @@ export function VmAccountTab(props: VmAccountTabProps) {
                     {vmHasAccount(vm) ? '已绑定' : '—'}
                   </Field>
                   <Field label='Refresh' compact>
-                    {vm.has_refresh || vm.siwc ? '已绑定' : '—'}
+                    {vm.has_refresh || pendingCodex(vm) ? '已绑定' : '—'}
                   </Field>
                   <Field label='过期' compact>
-                    {fmtExpiresAt(vm.siwc ? vm.siwc.expires_at : vm.expires_at)}
+                    {fmtExpiresAt(
+                      pendingCodex(vm) ? vm.siwc?.expires_at : vm.expires_at
+                    )}
                   </Field>
                 </>
               )}

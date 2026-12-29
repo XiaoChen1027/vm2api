@@ -158,6 +158,7 @@ async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
     .unwrap();
     let vm = fleet.get_vm("remote").unwrap();
     let owner = CodexResponseOwner {
+        use_siwc: false,
         node_key: vm.node_key.clone(),
         account_id: Some("W1".into()),
         kernel_account: None,
@@ -2638,4 +2639,120 @@ fn responses_negotiate_error_trailers_and_every_code_is_a_failure() {
     }
     assert_eq!(kind(""), None);
     assert!(kernel_stream_error(&HeaderMap::new()).is_none());
+}
+
+#[test]
+fn siwc_only_routes_compatible_requests_on_paired_slots() {
+    let mut vm = VmRuntimeRecord::default();
+    let mut headers = HeaderMap::new();
+    assert!(!use_siwc_for_request(&vm, &headers));
+    vm.use_siwc = true;
+    assert!(use_siwc_for_request(&vm, &headers));
+    for ua in [
+        "Codex Desktop/1",
+        "codex_cli_rs/1",
+        "Codex-TUI",
+        "codex-acp/2",
+        "codex_exec",
+    ] {
+        headers.insert("user-agent", HeaderValue::from_static(ua));
+        assert!(!use_siwc_for_request(&vm, &headers), "{ua}");
+    }
+    headers.insert("user-agent", HeaderValue::from_static("OpenAI-Python/1"));
+    assert!(use_siwc_for_request(&vm, &headers));
+}
+
+#[tokio::test]
+async fn siwc_sends_only_public_responses_headers_and_retries_one_401() {
+    use crate::api_direct::SelectedSubKey;
+    use serde_json::{Value, json};
+    struct Provider;
+    #[async_trait::async_trait]
+    impl SiwcProvider for Provider {
+        async fn authorize(
+            &self,
+            _: &VmRuntimeRecord,
+            rejected: Option<&str>,
+        ) -> Result<SelectedSubKey, GatewayError> {
+            let key = match rejected {
+                None => "first",
+                Some("first") => "second",
+                _ => panic!("unexpected retry"),
+            };
+            Ok(SelectedSubKey {
+                key_id: None,
+                api_key: key.into(),
+                proxy_url: None,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vm = VmRuntimeRecord {
+        use_siwc: true,
+        dataplane: "http_mock".into(),
+        proxy_url: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+        ..Default::default()
+    };
+    let server = tokio::spawn(async move {
+        for (key, status) in [("first", 401), ("second", 200)] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |req: Request<Incoming>| async move {
+                assert_eq!(req.uri().path(), "/v1/responses");
+                let headers = req.headers();
+                assert_eq!(headers["authorization"], format!("Bearer {key}"));
+                assert_eq!(headers["session_id"], "session");
+                assert_eq!(headers["x-client-request-id"], "session");
+                assert!(!headers.contains_key("chatgpt-account-id"));
+                let raw = req.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    body,
+                    json!({
+                        "model":"test", "stream":true, "store":false,
+                        "stream_options":{"reasoning_summary_delivery":"auto"},
+                        "reasoning":{"effort":"high"}, "input":[{"role":"user","content":"hello"}]
+                    })
+                );
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("connection", "close")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            });
+            srv_http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+                .unwrap();
+        }
+    });
+    let client = CodexUdsClient::new(
+        PathBuf::new(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    );
+    assert!(client.siwc.set(Arc::new(Provider)).is_ok());
+    let mut env = sample_codex_envelope();
+    env.session.session_id = Some("session".into());
+    env.headers
+        .insert("chatgpt-account-id".into(), "private".into());
+    env.body.raw_passthrough = json!({
+        "model":"test", "stream":false, "store":true, "temperature":1, "client_metadata":{},
+        "generate":true, "safety_identifier":"private",
+        "stream_options":{"include_usage":true,"reasoning_summary_delivery":"auto"},
+        "prompt_cache_retention":"24h", "max_completion_tokens":400, "prompt_cache_options":{},
+        "input":[{"type":"configuration_update","reasoning":{"effort":"low"}},
+                 {"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":"high"}}]
+    }).as_object().cloned();
+    let timeout = Duration::from_secs(3);
+    let response = client
+        .dispatch_siwc(&vm, &mut env, None, None, timeout, timeout)
+        .await
+        .unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(env.account.is_none());
+    assert!(!env.headers.contains_key("authorization"));
+    server.await.unwrap();
 }

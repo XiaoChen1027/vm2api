@@ -29,7 +29,7 @@ import {
   type SiwcRow,
   submitSiwcCallbacks,
 } from './siwc'
-import { slotAction, slotQuota } from './vm-brief-model'
+import { slotAction, slotQuota, slotReason } from './vm-brief-model'
 import { needsAttention } from './vm-rack-model'
 
 vi.mock('@/lib/api', async (original) => ({
@@ -39,6 +39,7 @@ vi.mock('@/lib/api', async (original) => ({
 
 const NOW = 1_800_000_000_000
 const link = (n: number, expiresAt = NOW + 600_000): SiwcLink => ({
+  step: 'siwc',
   vmId: `vm-c-0${n}`,
   sessionId: `session-${n}`,
   state: `state-${n}`,
@@ -138,10 +139,10 @@ describe('批量提交', () => {
       (id, row) => (rows[id] = row)
     )
     expect(rows).toEqual({
-      'vm-c-01': { done: true },
-      'vm-c-02': { link: undefined, error: '授权被拒绝' },
-      'vm-c-03': { link: links[2], error: '稍后重试' },
-      'vm-c-04': { done: true },
+      'vm-c-01': { pendingCodex: true },
+      'vm-c-02': { pendingCodex: false, link: undefined, error: '授权被拒绝' },
+      'vm-c-03': { pendingCodex: false, link: links[2], error: '稍后重试' },
+      'vm-c-04': { pendingCodex: true },
     })
     expect(results.filter((r) => r.link).map((r) => r.text)).toEqual([
       callback('state-3'),
@@ -173,7 +174,7 @@ describe('批量提交', () => {
     )
   })
 
-  it('只列空的 GPT 槽，未绑出口的不能生成链接', () => {
+  it('列出可继续授权的 GPT 槽，未绑出口的不能生成链接', () => {
     const html = render(<SiwcBatch />, [
       empty,
       signedIn,
@@ -190,8 +191,9 @@ describe('批量提交', () => {
     expect(html).toContain('没出口')
     expect(html).toContain('未绑出口')
     expect(html.match(/生成链接/g)).toHaveLength(1 + 1) // 标题一次，按钮一次
-    for (const name of ['已上号', '有凭证', 'Claude 槽'])
-      expect(html).not.toContain(name)
+    expect(html).toContain('继续 Codex OAuth')
+    expect(html).toContain('siwc@example.invalid')
+    for (const name of ['有凭证', 'Claude 槽']) expect(html).not.toContain(name)
   })
 })
 
@@ -212,7 +214,7 @@ describe('SIWC 槽的标识', () => {
 
   it('状态、类型和操作', () => {
     for (const status of [accountStatus, poolStatus]) {
-      expect(status(signedIn).text).toBe('SIWC · 已上号，不参与调度')
+      expect(status(signedIn).text).toBe('SIWC · 待完成 Codex OAuth')
       expect(status(ended)).toMatchObject({ key: 'bad', cls: 'bad' })
     }
     expect(credentialStatus(signedIn).text).toBe('有效')
@@ -224,19 +226,93 @@ describe('SIWC 槽的标识', () => {
     expect(vmSchedulableProps(signedIn)).toMatchObject({
       disabled: true,
       schedulable: false,
+      unschedulableText: '完成 Codex OAuth 后可开启调度',
     })
     expect(slotQuota(signedIn, NOW)).toMatchObject({ kind: 'text' })
-    expect(slotAction(signedIn)).toEqual({ kind: 'detail', label: '查看账号' })
+    expect(slotAction(signedIn)).toEqual({
+      kind: 'reauth',
+      label: '继续 Codex OAuth',
+    })
     expect(slotAction(ended)).toEqual({ kind: 'reauth', label: '重新授权' })
   })
 
   it('面板显示账号和刷新按钮，收起其他添加方式', () => {
     const html = render(<CodexCredentialPanel vm={signedIn} />)
-    expect(html).toContain('SIWC · 已上号，不参与调度')
+    expect(html).toContain('SIWC · 待完成 Codex OAuth')
     expect(html).toContain('siwc@example.invalid')
     expect(html).toContain('刷新凭证')
+    expect(html).toContain('继续 Codex OAuth')
+    expect(render(<CodexCredentialPanel vm={ended} />)).not.toContain(
+      '继续 Codex OAuth'
+    )
     expect(html).toContain('ChatGPT 设置')
     expect(html).not.toContain('role="tab"')
     expect(render(<CodexCredentialPanel vm={empty} />)).toContain('SIWC')
   })
+})
+
+it('第二步只接受 Codex 完整回调，生成链接与换票都绑定 SIWC', async () => {
+  vi.mocked(api).mockResolvedValue({
+    auth_url: 'https://auth.example.invalid',
+    session_id: 'session-2',
+    state: 'state-2',
+    expires_at: NOW + 600_000,
+  })
+  const next = await generateSiwcLink('vm-c-02', 'ignored', 'codex')
+  const auth = { flavor: 'codex', use_siwc: true }
+  expect(JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))).toEqual(
+    auth
+  )
+  const url = 'http://localhost:1455/auth/callback?code=two&state=state-2'
+  const lines = matchSiwcCallbacks(
+    [callback('state-2'), url, callback('state-1')].join(' '),
+    [link(1), next],
+    NOW
+  )
+  expect(lines.map((l) => l.link?.step)).toEqual([undefined, 'codex', 'siwc'])
+  const results = await submitSiwcCallbacks(
+    [{ text: url, link: next }],
+    vi.fn()
+  )
+  expect(results[0].done).toBe(true)
+  expect(JSON.parse(String(vi.mocked(api).mock.calls[1][1]?.body))).toEqual({
+    session_id: 'session-2',
+    code: url,
+    ...auth,
+  })
+})
+
+it('双授权完成后恢复 Codex 调度与额度，SIWC 失效时单独提示', () => {
+  const paired = {
+    ...signedIn,
+    use_siwc: true,
+    has_token: true,
+    has_refresh: true,
+    schedulable: true,
+    schedule_state: 'on',
+    availability_state: 'available',
+    unschedulable_reason: null,
+  } as Vm
+  expect(availabilityStateOf(paired)).toBe('available')
+  expect(accountUsable(paired)).toBe(true)
+  expect(vmSchedulableProps(paired)).toMatchObject({
+    disabled: false,
+    schedulable: true,
+  })
+  expect(slotAction(paired)).toEqual({ kind: 'switch' })
+  expect(slotQuota(paired, NOW).kind).toBe('readings')
+  const html = render(<CodexCredentialPanel vm={paired} />)
+  expect(html).toContain('已完成双授权')
+  expect(html).toContain('重新授权 Codex OAuth')
+  expect(html).not.toContain('继续 Codex OAuth')
+  const failed = { ...paired, siwc: ended.siwc }
+  expect(render(<CodexCredentialPanel vm={failed} />)).toContain(
+    'SIWC · 需重新授权'
+  )
+  expect(accountUsable(failed)).toBe(true)
+  expect(slotReason(failed, NOW)).toContain('SIWC 需重新授权')
+  expect(slotAction(failed)).toEqual({ kind: 'reauth', label: '重新授权 SIWC' })
+  expect(render(<CodexCredentialPanel vm={failed} />)).toContain(
+    '刷新 Codex OAuth'
+  )
 })

@@ -1,7 +1,7 @@
 import { lazy, Suspense } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, pendingCodex } from '@/lib/vm-kind'
 import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { CompactResetActions } from '@/features/vm/claude-reset-compact'
@@ -95,7 +95,7 @@ export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
       </Suspense>
     )
   }
-  if (vm.siwc) return null
+  if (pendingCodex(vm)) return null
   if (isCodexVm(vm)) return <OpenaiQuotaActions vm={vm} compact now={now} />
   return (
     <div className='flex flex-wrap items-center gap-1'>

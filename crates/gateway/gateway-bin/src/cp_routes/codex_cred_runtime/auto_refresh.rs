@@ -65,7 +65,7 @@ impl GatewaySlotCredRuntime {
                 }));
         if !check.should_stop.is_some_and(|stop| stop())
             && !ended
-            && !self.siwc().holds(vm_id)
+            && (vm["codex"]["use_siwc"] == true || !self.siwc().holds(vm_id))
             && (!check.active_only || active_codex(&vm))
             && due
         {
@@ -150,7 +150,7 @@ impl GatewaySlotCredRuntime {
                 let should_stop = &should_stop;
                 async move {
                     let vm = to_serde(&JsValue::Object(record));
-                    if should_stop() || !active_codex(&vm) || self.siwc().holds(&vm_id) {
+                    if should_stop() || !active_codex(&vm) || (vm["codex"]["use_siwc"] != true && self.siwc().holds(&vm_id)) {
                         return (0, 0);
                     }
                     let check = AutomaticRefresh {

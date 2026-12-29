@@ -1,5 +1,4 @@
-//! Slots signed in with ChatGPT (SIWC): the account is onboarded and refreshable, but the slot
-//! never holds a Codex credential and never serves requests.
+//! A ChatGPT sign-in stays pending until Codex OAuth completes on the same slot.
 
 use crate::jscompat_local::json::{JsObject, JsValue};
 use std::path::Path;
@@ -13,6 +12,11 @@ pub fn is_siwc_slot(vm: &JsObject) -> bool {
         vm.get("codex").and_then(|c| c.get("siwc")),
         Some(JsValue::Object(_))
     )
+}
+
+pub fn pending_codex(vm: &JsObject) -> bool {
+    is_siwc_slot(vm)
+        && vm.get("codex").and_then(|cx| cx.get("use_siwc")) != Some(&JsValue::Bool(true))
 }
 
 /// The slot holds a SIWC account: metadata, or a credential file whose metadata write was lost.

@@ -857,7 +857,7 @@ async fn a_refresh_before_the_allowed_time_sends_nothing() {
 }
 
 #[tokio::test]
-async fn codex_and_siwc_credentials_never_share_a_slot() {
+async fn unpaired_codex_logins_and_imports_cannot_overwrite_siwc() {
     let f = fixture().await;
     f.sign_in("vm-c-01").await;
     let vm = json!({ "id": "vm-c-01" });
@@ -993,4 +993,180 @@ async fn the_keep_alive_refreshes_only_what_is_due() {
     assert_eq!(f.rt.siwc_keepalive(next_day, || false).await, (1, 0));
     assert_eq!(refresh_token("vm-c-05"), "secret-rt-3");
     assert_eq!(f.rt.siwc_keepalive(next_day, || false).await, (0, 0));
+}
+
+const SLOT: &str = "vm-c-01";
+
+fn pair_body() -> Value {
+    json!({"flavor": "codex", "use_siwc": true})
+}
+
+fn codex_answer(email: &str) -> Value {
+    let mut c = claims(None);
+    c["email"] = json!(email);
+    c["https://api.openai.com/auth"] = json!({"chatgpt_account_id": "workspace"});
+    answer(10, Some(id_token(&c)))
+}
+
+impl Fixture {
+    async fn pair_link(&self) -> Result<Value, CodexCredError> {
+        self.rt
+            .codex_generate_auth_url(SLOT, "", &pair_body())
+            .await
+    }
+
+    async fn pair(&self, session: &Value, state: &str) -> Result<Value, CodexCredError> {
+        let callback = format!("http://localhost:1455/auth/callback?code=second&state={state}");
+        self.rt
+            .codex_exchange_auth_code(
+                &self.vm(SLOT),
+                session["session_id"].as_str().unwrap(),
+                &callback,
+                "",
+                &pair_body(),
+                "admin",
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn siwc_requires_the_same_account_and_a_fresh_codex_callback() {
+    let f = fixture().await;
+    assert_eq!(code(f.pair_link().await).0, 409);
+    f.sign_in(SLOT).await;
+    let before = std::fs::read(f.file(SLOT)).unwrap();
+    let s = f.pair_link().await.unwrap();
+    let state = s["state"].as_str().unwrap();
+    for bad in ["", "wrong", "x&state=y"] {
+        assert_eq!(code(f.pair(&s, bad).await).0, 400);
+    }
+    assert_eq!(f.mock.token_requests().len(), 1);
+    f.mock.push(200, &codex_answer("other@example.invalid"));
+    assert_eq!(code(f.pair(&s, state).await).0, 409);
+    assert_eq!(code(f.pair(&s, state).await).0, 400);
+    let mut missing = codex_answer("siwc@example.invalid");
+    missing["refresh_token"] = json!("");
+    f.mock.push(200, &missing);
+    let s = f.pair_link().await.unwrap();
+    assert_eq!(code(f.pair(&s, s["state"].as_str().unwrap()).await).0, 409);
+    assert_eq!(std::fs::read(f.file(SLOT)).unwrap(), before);
+    assert_eq!(f.vm(SLOT)["unschedulable"]["reason"], "no_credential");
+    assert!(!has_codex_credential(&f.dir, &f.vm(SLOT)));
+}
+
+#[tokio::test]
+async fn paired_siwc_dispatch_and_refresh_use_independent_grants() {
+    use gateway_upstream::SiwcProvider;
+    let f = fixture().await;
+    f.sign_in(SLOT).await;
+    let s = f.pair_link().await.unwrap();
+    let stale = f.pair_link().await.unwrap();
+    f.mock.push(200, &codex_answer("SIWC@example.invalid"));
+    let out = f.pair(&s, s["state"].as_str().unwrap()).await.unwrap();
+    assert_eq!(out["vm"]["use_siwc"], true);
+    assert_eq!(out["vm"]["has_token"], true);
+    assert_eq!(out["vm"]["siwc"]["subject"], SUBJECT);
+    assert!(!out.to_string().contains("secret-"));
+    let record = f.vm(SLOT);
+    assert_eq!(record["schedulable"], true);
+    assert!(!record.to_string().contains("secret-"));
+    assert!(crate::cp_wire::slotexec::has_schedulable_credential(
+        &f.dir, &record
+    ));
+    assert_eq!(
+        code(f.pair(&stale, stale["state"].as_str().unwrap()).await).0,
+        409
+    );
+    let vm = gateway_store::parse_vm_runtime_record(&f.dir, &record, &json!({})).unwrap();
+    assert!(vm.use_siwc);
+    assert_eq!(
+        f.siwc.authorize(&vm, None).await.unwrap().api_key,
+        "secret-at-1"
+    );
+    f.mock.push(200, &answer(2, None));
+    for _ in 0..2 {
+        let key = f.siwc.authorize(&vm, Some("secret-at-1")).await.unwrap();
+        assert_eq!(key.api_key, "secret-at-2");
+    }
+    let outer = || crate::cp_routes::vm_codex::read_codex_accounts(&f.dir, SLOT)[0].clone();
+    assert_eq!(outer()["refresh_token"], "secret-rt-10");
+    assert_eq!(f.mock.token_requests().len(), 3);
+    f.edit_stored(SLOT, |c| c.expires_at = 0);
+    f.mock.push(200, &answer(3, None));
+    assert_eq!(
+        f.siwc.authorize(&vm, None).await.unwrap().api_key,
+        "secret-at-3"
+    );
+    f.mock.push(200, &answer(4, None));
+    f.mock.push(200, &answer(11, None));
+    f.rt.codex_refresh_credential(&f.vm(SLOT)).await.unwrap();
+    assert_eq!(outer()["refresh_token"], "secret-rt-11");
+    assert_eq!(f.stored(SLOT).refresh_token, "secret-rt-4");
+    let requests = f.mock.token_requests();
+    assert_eq!(requests[4]["refresh_token"], "secret-rt-3");
+    assert_eq!(requests[5]["refresh_token"], "secret-rt-10");
+    assert_eq!(f.vm(SLOT)["schedulable"], true);
+    assert_eq!(f.vm(SLOT)["codex"]["use_siwc"], true);
+    assert!(!f.vm(SLOT).to_string().contains("secret-"));
+    f.mock.push(400, &json!({"error":"invalid_grant"}));
+    assert!(f.siwc.authorize(&vm, Some("secret-at-4")).await.is_err());
+    assert!(f.siwc.authorize(&vm, None).await.is_err());
+    assert_eq!(outer()["refresh_token"], "secret-rt-11");
+    assert_eq!(
+        f.vm(SLOT)["codex"]["siwc"]["refresh_error"],
+        REAUTH_REQUIRED
+    );
+    f.sign_in(SLOT).await;
+    assert_eq!(f.vm(SLOT)["codex"]["use_siwc"], true);
+    assert_eq!(outer()["refresh_token"], "secret-rt-11");
+}
+
+#[tokio::test]
+async fn paired_refresh_keeps_successful_rotations_when_the_other_fails() {
+    let f = fixture().await;
+    f.sign_in(SLOT).await;
+    let s = f.pair_link().await.unwrap();
+    f.mock.push(200, &codex_answer("siwc@example.invalid"));
+    f.pair(&s, s["state"].as_str().unwrap()).await.unwrap();
+    let codex = || crate::cp_routes::vm_codex::read_codex_accounts(&f.dir, SLOT)[0].clone();
+
+    // The Codex leader pass must leave the SIWC credential alone.
+    f.mock.push(200, &answer(11, None));
+    assert_eq!(
+        f.rt.codex_credential_keepalive(CpRoutesState::now_ms() + 3_600_000, || false)
+            .await,
+        (1, 0)
+    );
+    assert_eq!(codex()["refresh_token"], "secret-rt-11");
+    assert_eq!(f.stored(SLOT).refresh_token, "secret-rt-1");
+
+    f.mock.push(503, &json!({}));
+    f.mock.push(200, &answer(12, None));
+    assert_eq!(
+        code(f.rt.codex_refresh_credential(&f.vm(SLOT)).await).1,
+        "siwc_unavailable"
+    );
+    assert_eq!(codex()["refresh_token"], "secret-rt-12");
+    assert_eq!(f.stored(SLOT).refresh_token, "secret-rt-1");
+
+    f.mock.push(200, &answer(2, None));
+    f.mock.push(503, &json!({}));
+    assert!(f.rt.codex_refresh_credential(&f.vm(SLOT)).await.is_err());
+    assert_eq!(codex()["refresh_token"], "secret-rt-12");
+    assert_eq!(f.stored(SLOT).refresh_token, "secret-rt-2");
+    assert!(f.vm(SLOT)["codex"]["siwc"]["refresh_error"].is_null());
+}
+
+#[tokio::test]
+async fn siwc_refresh_lead_is_bounded_for_short_lived_tokens() {
+    let f = fixture().await;
+    f.sign_in(SLOT).await;
+    let mut cred = f.stored(SLOT);
+    for (lifetime, due) in [(3600, 3300), (240, 120), (45, 30), (15, 15)] {
+        cred.expires_at = cred.refreshed_at + lifetime * 1000;
+        let due = cred.refreshed_at + due * 1000;
+        assert!(!cred.refresh_due(due - 1));
+        assert!(cred.refresh_due(due));
+    }
 }

@@ -2205,6 +2205,10 @@ pub fn enrich_vm_with(
         };
 
     let mut o = Obj::new();
+    if is_codex && v["siwc"].is_object() {
+        o.set("siwc", v["siwc"].clone())
+            .set("use_siwc", v["use_siwc"] == true);
+    }
     o.set("id", v.get("id").cloned().unwrap_or(Value::Null))
         .set(
             "slot_code",

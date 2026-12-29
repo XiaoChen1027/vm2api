@@ -89,7 +89,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（近 1h SLA/TTFT）、`billing`。`summary` 的请求数、Token、缓存与费用都是 `usage_logs` 累计；用量查询失败时这些字段、`billing` 为 `null`，近 1h 查询失败时 `ops` 为 `null` |
-| GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态，用 ChatGPT 登录（SIWC）上号的槽另带 `siwc`，见「[SIWC 上号](#siwc-上号)」；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
+| GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态，用 ChatGPT 登录（SIWC）的槽另带 `siwc` 和 `use_siwc`，见「[SIWC 上号](#siwc-上号)」；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
 | GET | `/vms/create-options` | 创建默认规格、本机 KVM 探测和 `crag_supported`（本机 Linux amd64 能力，不表示可信包已下载）。 |
 | POST | `/vms/create` | `runtime_type` 支持 `"docker"` / `"kvm"` / `"host"`。OpenAI/Codex 槽默认 `runtime_type: "host"`（宿主机 Rust 内核，不创建容器、跳过 `kernel`/`machine`/节点放置校验，经 `kin-computer` 生成 Linux `x86_64` 物理档案 `data/computers/<id>/computer-profile.json` 并在响应返回脱敏 `computer_profile`），不接受 `dataplane`。Anthropic/Claude 槽仍限 `"docker"` / `"kvm"`，`kernel` 为客体系统，可选 `dataplane: "wrap"`（默认）或 `"crag"`（v2）；受支持的目标预装两套内核，包括 `start: false`，缺包返回 `409` 而不创建记录，选 CRAG 但无有效授权时仅创建停机槽并返回 `start_error` 提示先授权，不支持的目标显式选 CRAG 返回 `409 crag_v2_unsupported_placement`。 |
 | GET | `/vms/:id/package` | 仅 admin/master（响应头 `Cache-Control: no-store`）。导出无状态 v2 `vm2api-vm-package` JSON（不含 `vm.id` / `slot_code` / `proxy.id` / `account_key`），含邮箱、订阅元数据、SOCKS5/HTTP 代理及完整环境指纹（Docker/KVM `fingerprint` / `machine_profile` / `machine` / `guest_machine_id` / `computer_files` / `claude_profile`；宿主机 Codex `computer_profile` / `system_files` / `identity_json`）。 |
@@ -114,10 +114,10 @@
 | GET/PUT | `/test-schedule/default` | 全局默认调度模板（时间结构 + 可选 `mode`/`auto_renew`）。GET 所有已登录角色可读；**PUT 仅 admin/master**（body `{ schedule: { frequency, …, mode?, auto_renew? } }`，非法组合与单槽 PUT 一样 400；`schedule: null` 清除） |
 | POST | `/test-schedule/sync` | 覆盖写调度：`{ scope: "all" \| "ids", vm_ids?, schedule, test? }`。**`scope=ids`**：同步 `schedule` 中的时间结构与显式提供的 `mode`/`auto_renew`（未提供则保留槽内原值），**不同步** prompt、模型、token·effort、`enabled`。**`scope=all`** 且带 `test`：另同步 `enabled`、模型/Prompt/token·effort（同类槽）及显式 `test.mode`/`test.auto_renew`；异类槽（Claude↔Codex）仍保留本槽模型与 Prompt，但同步开关、时间与 `mode`/`auto_renew`。无计划槽创建且 `enabled=false`（模型/Prompt 取该槽已有计划或 test-chat 默认）。租户 `scope=all` 仅自己的槽；逐槽权限同 test-schedule |
 | POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经回环 `/v1/messages/count_tokens` 执行本地计数（固定 `local` 本地估算，不发起真实上游请求、不选号、不绑定 sticky、不计费；`count_tokens_mode` 历史值兼容并在保存时归一化为 `local`）。body `{ model, messages, system?, tools? }`。完整 OAuth 仍返回 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（仅显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
-| POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token。SIWC 槽刷新 SIWC 凭证，见「[SIWC 上号](#siwc-上号)」 |
+| POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token。SIWC 槽按配对状态刷新一套或两套凭证，见「[SIWC 上号](#siwc-上号)」 |
 | POST | `/vms/:id/oauth/to-setup-token` | 把当前完整 OAuth 活票改成 Setup Token（保留 refresh/过期）。已是 setup-token 则幂等 |
-| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端。Codex 槽同时返回 `state`；传 `batch: true` 时链接有效期由 10 分钟改为 60 分钟。GPT 槽传 `flavor: "siwc"` 用 ChatGPT 登录，见「[SIWC 上号](#siwc-上号)」 |
-| POST | `/vms/:id/oauth/exchange-code` | CAI / Setup Token 提交会话 ID 和授权码；导入并同步后才返回成功。Claude Code 的回调由专用终端处理。`flavor: "siwc"` 的 `code` 必须是完整回调地址 |
+| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端。Codex 槽同时返回 `state`；传 `batch: true` 时链接有效期由 10 分钟改为 60 分钟。GPT 槽可先用 SIWC 登录，再完成 Codex OAuth，见「[SIWC 上号](#siwc-上号)」 |
+| POST | `/vms/:id/oauth/exchange-code` | CAI / Setup Token 提交会话 ID 和授权码；导入并同步后才返回成功。Claude Code 的回调由专用终端处理。SIWC 双授权两步的 `code` 都必须是完整回调地址 |
 | POST | `/vms/:id/credentials/sync` | 管理员手动同步 Claude 客户端凭证，成功返回 `{ synced: true }`。无凭证返回 409，同步失败返回 502；不换票、不回传 token，并排除凭证内邮箱字段。远程槽保留节点已轮换凭证、剔除遗留邮箱并修复客户端链接 |
 | GET/POST | `/vms/:id/official-cc-bootstrap` | 初装进度 / `{ manual:true }` 再跑 |
 | GET/PUT | `/vms/:id/seed-settings` | 播种；面板默认锁定，解锁后改、播种前确认。`settings.json` 可编辑 env（经 `extra_env`）与 `theme`；`autoUpdates`/`grove_enabled` 与 TZ/LANG/LC_ALL、telemetry/bedrock/vertex 等契约 env 只读展示，TZ/LANG 经 PUT `timezone` / `timezone_follow_proxy` / `locale` 写入槽位后再播种，不经 `extra_env`；`claude_setting` 可编辑。`GET ?debug=1` 额外返回 `telemetry_log`（最近 40 行脱敏上传审计，默认不带） |
@@ -267,25 +267,34 @@ Claude 的 `PATCH /api/panel/vms/:id` 亦支持 `quota_override.daily_session_li
 
 ### SIWC 上号
 
-GPT 槽可以用 ChatGPT 登录（Sign in with ChatGPT）上号。目前只保存和刷新授权，**不参与调度**：槽位保持 `no_credential`，`has_token` 为 `false`，不查额度，也不会被健康、额度和音频探测选中。流程和存储见 [OAuth 凭证生命周期](OAUTH.md#siwcgpt-槽用-chatgpt-登录)。
+已绑定可用出口的 GPT 槽先完成 SIWC，再用同一账号完成 Codex OAuth。已有 SIWC 的槽可以从第二步继续。请求分流与存储见 [OAuth 凭证生命周期](OAUTH.md#siwcgpt-槽用-chatgpt-登录)。
 
-- **生成链接**：`POST /vms/:id/oauth/generate-auth-url`，body `{ flavor: "siwc", agent_name? }`。`agent_name` 是显示在 ChatGPT 里的应用名，默认 `vm2api`，最长 512 字节，只在首次授权时使用。返回 `{ auth_url, session_id, state, expires_at, vm_id, flavor }`，10 分钟内有效。
-- **完成授权**：`POST /vms/:id/oauth/exchange-code`，body `{ flavor: "siwc", session_id, code }`。`code` 传浏览器地址栏里的完整地址（`http://127.0.0.1:1455/auth/callback?code=…&state=…&client_id=…`），不接受单独的授权码。
-- **刷新**：`POST /vms/:id/oauth/refresh`。
+每步先调用 `POST /vms/:id/oauth/generate-auth-url` 获取 `auth_url`、`session_id`、`state`、`expires_at`、`vm_id` 和 `flavor`，再调用 `POST /vms/:id/oauth/exchange-code`。使用本步骤返回的 `session_id`，在 `code` 中传入浏览器的完整回调地址。两步的链接默认各有效 10 分钟。
 
-列表和详情里的 `siwc`：`{ client_id, subject, email, scopes, expires_at, refreshed_at, earliest_refresh_at, refresh_error }`，同时 `credential_mode` 为 `"siwc"`。`refresh_error` 为 `reauth_required`（要重新授权）、`unavailable`（上次没刷新成，凭证还在）或 `null`。任何响应都不含 token。
+| 步骤 | 生成链接的请求体 | 提交换票的请求体 | 回调地址示例 |
+|------|------------------|------------------|--------------|
+| 1. SIWC | `{ flavor: "siwc", agent_name? }` | `{ flavor: "siwc", session_id, code }` | `http://127.0.0.1:1455/auth/callback?code=…&state=…&client_id=…` |
+| 2. Codex OAuth | `{ flavor: "codex", use_siwc: true }` | `{ flavor: "codex", use_siwc: true, session_id, code }` | `http://localhost:1455/auth/callback?code=…&state=…` |
+
+`agent_name` 是首次授权时在 ChatGPT 中显示的应用名，默认 `vm2api`，最长 512 字节。第一步完成后，`use_siwc` 和 `has_token` 均为 `false`，槽位保持 `no_credential`。第二步成功后 `use_siwc` 为 `true`，`has_token` 和 `has_refresh` 反映 Codex 凭证状态，槽位按普通 Codex 规则调度和探测。
+
+列表和详情返回 `credential_mode: "siwc"` 和 `siwc` 元数据（`client_id`、`subject`、`email`、`scopes`、`expires_at`、`refreshed_at`、`earliest_refresh_at`、`refresh_error`）。`refresh_error` 为 `reauth_required`（需要重新授权 SIWC）、`unavailable`（上次刷新失败，凭证已保留）或 `null`。响应不含 token。
+
+`POST /vms/:id/oauth/refresh` 在第一步后只刷新 SIWC，配对后分别尝试刷新 SIWC 和 Codex。若一方失败，另一方成功刷新的结果仍会保存。
 
 | 状态 | 错误码 | 含义 |
 |------|--------|------|
 | 400 | `siwc_callback_invalid` | 不是完整的回调地址，或缺少 `client_id` |
+| 400 | `callback_invalid` / `session_mismatch` | 第二步回调格式无效，或授权方式与会话不匹配 |
 | 400 | `siwc_authorization_denied` | ChatGPT 返回了授权错误 |
 | 400 | `state_mismatch` / `session_expired` / `session_vm_mismatch` | 回调和授权会话对不上，或会话已过期 |
 | 400 | `siwc_rejected` | OpenAI 拒绝换票，或返回的身份没有通过校验 |
 | 400 | `siwc_sharing_disabled` | 授权时没有允许使用 ChatGPT 套餐 |
 | 400 | `siwc_document` | 把 SIWC 账号文件当作 Codex 凭证导入 |
 | 400 | `agent_name_invalid` | 应用名过长或含控制字符 |
-| 409 | `siwc_credential_present` | 该槽已用 SIWC 上号，要先清除凭证才能导入 Codex 凭证或槽位包 |
-| 409 | `siwc_account_conflict` | 该槽已有 Codex 凭证或另一个 SIWC 账号，或不是 GPT 槽 |
+| 409 | `siwc_credential_present` | 请继续第二步。要导入其他凭证或槽位包，须先清除本槽凭证 |
+| 409 | `siwc_account_conflict` | 槽位或第一步凭证不符合要求、两次授权账号不匹配，或缺少刷新凭证 |
+| 409 | `account_changed` | 授权期间槽位凭证发生变化，请重新生成链接 |
 | 409 | `siwc_refresh_too_early` | 还没到 OpenAI 允许的刷新时间 |
 | 409 | `siwc_reauth_required` | 授权已失效，要重新授权 |
 | 502 | `siwc_unavailable` | 暂时连不上登录服务，原凭证不变 |

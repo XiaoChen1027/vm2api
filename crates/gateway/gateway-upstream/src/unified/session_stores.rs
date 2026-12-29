@@ -137,6 +137,7 @@ fn estimate_turn_bytes(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexResponseOwner {
+    pub use_siwc: bool,
     pub node_key: CompactString,
     pub account_id: Option<CompactString>,
     /// The exact ABI2 generation sent on the successful hop. Dedicated slots have no ABI2 account.

@@ -20,7 +20,7 @@ type CodexImportMode = 'oauth' | 'json' | 'siwc'
 const MODES: { id: CodexImportMode; label: string }[] = [
   { id: 'oauth', label: 'OAuth' },
   { id: 'json', label: '账号文件' },
-  { id: 'siwc', label: 'SIWC' },
+  { id: 'siwc', label: 'SIWC 双授权' },
 ]
 
 type Link = {
@@ -102,7 +102,7 @@ export function CodexCredentialPanel({
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
   const [picked, setMode] = useState<CodexImportMode>('oauth')
-  // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
+  // SIWC 的第二步必须沿用本槽的授权会话。
   const mode = vm.siwc ? 'siwc' : picked
   const [text, setText] = useState('')
   const [code, setCode] = useState('')
@@ -245,9 +245,7 @@ export function CodexCredentialPanel({
 
   return (
     <div className='space-y-3'>
-      {vm.siwc ? (
-        <Hint>换用 OAuth 或账号文件前，请先清除凭证。</Hint>
-      ) : (
+      {vm.siwc ? null : (
         <>
           <Hint>
             对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
@@ -257,7 +255,16 @@ export function CodexCredentialPanel({
         </>
       )}
       {mode === 'siwc' ? (
-        <SiwcPanel vm={vm} onCommitted={onCommitted} />
+        <SiwcPanel
+          key={vm.id}
+          vm={vm}
+          onCommitted={async (data) => {
+            await refreshAfterLogin()
+            if (onCommitted)
+              onCommitted(data, vm.id, '已完成 SIWC 和 Codex OAuth 双授权')
+            else toast.success('已完成 SIWC 和 Codex OAuth 双授权')
+          }}
+        />
       ) : mode === 'oauth' ? (
         linkReady ? (
           <div className='space-y-2'>

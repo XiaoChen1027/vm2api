@@ -1561,6 +1561,7 @@ pub fn parse_vm_runtime_record(
         kernel_socket,
         worker_token_file,
         credentials_file,
+        use_siwc: is_codex && obj.get("codex").is_some_and(|c| c["use_siwc"] == true),
         account_id,
         plan_tier,
         proxy_id,

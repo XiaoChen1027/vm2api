@@ -2288,6 +2288,7 @@ fn codex_two_slot_runner(
             "failover": { "max_account_switches": 3 },
             "pool": { "keep_pin_on_model_gate": keep_pin, "session_affinity_first": true }
         }),
+        false,
     )
 }
 
@@ -2296,6 +2297,7 @@ fn codex_two_slot_runner_with_routing(
     url_b: String,
     clock: Arc<dyn scheduler_core::Clock>,
     routing: Value,
+    use_siwc: bool,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -2457,6 +2459,7 @@ fn codex_two_slot_runner_with_routing(
                 dataplane: CompactString::const_new("http_mock"),
                 account_id: Some(CompactString::const_new("acct-codex-a")),
                 proxy_url: Some(url_a),
+                use_siwc,
                 schedulable: true,
                 ..Default::default()
             },
@@ -2844,6 +2847,7 @@ async fn codex_isolation_turns(
             "vendors": {"openai": {"session": {"outbound_session": mode}}},
             "codex": codex,
         }),
+        false,
     );
     api_key.id = key.into();
 
@@ -3095,6 +3099,7 @@ async fn codex_child_continuation_cache_keys(key_id: &str, isolated: bool) -> Ve
             "pool": { "keep_pin_on_model_gate": true, "session_affinity_first": true },
             "codex": { "session_isolation_by_key": isolated }
         }),
+        false,
     );
     key.id = key_id.into();
     let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
@@ -5504,6 +5509,67 @@ fn assert_history_missing(outcome: UnifiedExecutionOutcome, runner: &FailoverRun
 }
 
 #[tokio::test]
+async fn siwc_and_codex_cannot_resume_each_others_responses_on_the_same_slot() {
+    use crate::{SelectedSubKey, SiwcProvider};
+    struct Grant;
+    #[async_trait::async_trait]
+    impl SiwcProvider for Grant {
+        async fn authorize(
+            &self,
+            vm: &gateway_store::VmRuntimeRecord,
+            rejected: Option<&str>,
+        ) -> Result<SelectedSubKey, GatewayError> {
+            assert_eq!(vm.vm_id, "cvm-a");
+            assert!(rejected.is_none());
+            Ok(SelectedSubKey {
+                key_id: None,
+                api_key: "test".into(),
+                proxy_url: None,
+            })
+        }
+    }
+    let seen = Arc::default();
+    let (url, server) = history_server(Arc::clone(&seen)).await;
+    let (runner, mut key, _) = codex_two_slot_runner_with_routing(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({}),
+        true,
+    );
+    assert!(runner.codex_client().siwc.set(Arc::new(Grant)).is_ok());
+    key.allowed_vms = vec!["cvm-a".into()];
+    let turn = |codex, id, previous| {
+        let mut ctx = history_turn(&key, id, previous);
+        if codex {
+            ctx.headers
+                .insert("user-agent", HeaderValue::from_static("codex_cli_rs/1"));
+        }
+        ctx
+    };
+    for (codex, id, response) in [
+        (false, "public", "resp_history_1"),
+        (true, "cli", "resp_history_2"),
+    ] {
+        history_success(runner.execute_unified(turn(codex, id, None)).await.unwrap()).await;
+        let owner = runner
+            .previous_responses()
+            .metadata(response)
+            .unwrap()
+            .codex_owner
+            .unwrap();
+        assert_eq!(owner.use_siwc, !codex);
+        let switched = runner
+            .execute_unified(turn(!codex, response, Some(response)))
+            .await
+            .unwrap();
+        assert_history_missing(switched, &runner);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
 async fn openai_redaction_single_vm_requires_local_history() {
     let seen = Arc::default();
     let (url, server) = history_server(Arc::clone(&seen)).await;
@@ -5513,6 +5579,7 @@ async fn openai_redaction_single_vm_requires_local_history() {
             url.clone(),
             Arc::new(scheduler_core::SystemClock),
             json!({"vendors":{"openai":{"redaction":{"enabled":enabled}}}}),
+            false,
         );
         key.allowed_vms = vec!["cvm-a".into()];
         let turn = history_turn(&key, "cold", Some("resp_absent"));

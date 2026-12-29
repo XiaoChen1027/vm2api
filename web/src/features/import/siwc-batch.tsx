@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Check } from 'lucide-react'
 import { toast } from 'sonner'
-import { isCodexVm, vmHasAccount } from '@/lib/vm-kind'
+import { isCodexVm, vmHasAccount, pendingCodex } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -27,7 +27,7 @@ function canSignIn(vm: Vm): boolean {
   return Boolean(vm.proxy?.host || vm.proxy_id)
 }
 
-/** 多台空 GPT 槽用 ChatGPT 登录：每台各自生成链接，回调地址一起粘贴、逐台提交。 */
+/** 空槽从 SIWC 开始，已有 SIWC 的槽继续 Codex OAuth。 */
 export function SiwcBatch() {
   const qc = useQueryClient()
   const dash = useQuery(dashboardQueryOptions())
@@ -39,7 +39,9 @@ export function SiwcBatch() {
 
   // 本页处理过的槽上号后不再是空槽，仍留在列表里显示结果。
   const vms = (dash.data?.vms || []).filter(
-    (vm) => rows[vm.id] || (isCodexVm(vm) && !vm.gemini && !vmHasAccount(vm))
+    (vm) =>
+      rows[vm.id] ||
+      (isCodexVm(vm) && !vm.gemini && (!vmHasAccount(vm) || pendingCodex(vm)))
   )
   const links = Object.values(rows).flatMap((row) => row.link ?? [])
   const lines = matchSiwcCallbacks(text, links, now)
@@ -49,12 +51,19 @@ export function SiwcBatch() {
   const patch = (id: string, row: SiwcRow) =>
     setRows((current) => ({ ...current, [id]: row }))
 
-  async function generate(id: string) {
-    patch(id, { ...rows[id], busy: true })
+  async function generate(vm: Vm) {
+    const id = vm.id
+    const codex =
+      (rows[id]?.pendingCodex ?? pendingCodex(vm)) &&
+      vm.siwc?.refresh_error !== 'reauth_required'
+    patch(id, { busy: true, pendingCodex: codex })
     try {
-      patch(id, { link: await generateSiwcLink(id, agentName) })
+      patch(id, {
+        pendingCodex: codex,
+        link: await generateSiwcLink(id, agentName, codex ? 'codex' : 'siwc'),
+      })
     } catch (error) {
-      patch(id, { error: errorText(error) })
+      patch(id, { pendingCodex: codex, error: errorText(error) })
     }
   }
 
@@ -71,8 +80,10 @@ export function SiwcBatch() {
     )
     setSubmitting(false)
     const done = results.filter((r) => r.done).length
-    const failed = results.length - done
-    if (done) toast.success(`${done} 台已完成 SIWC 上号`)
+    const pending = results.filter((r) => r.pendingCodex && !r.error).length
+    const failed = results.length - done - pending
+    if (pending) toast.success(`${pending} 台已完成 SIWC，请继续 Codex OAuth`)
+    if (done) toast.success(`${done} 台已完成双授权`)
     if (failed) toast.error(`${failed} 台没有完成，原因见列表`)
     await Promise.all([
       qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
@@ -83,7 +94,8 @@ export function SiwcBatch() {
   return (
     <div className='max-w-3xl space-y-6'>
       <p className='text-sm text-muted-foreground'>
-        用 ChatGPT 登录给多台空 GPT 槽上号。目前只上号，不参与调度。
+        每台槽先授权 SIWC，再用同一账号完成 Codex
+        OAuth。两步完成后才能参与调度。
       </p>
       <div className='max-w-xs space-y-1'>
         <Label htmlFor='siwc-batch-agent'>应用名</Label>
@@ -111,7 +123,7 @@ export function SiwcBatch() {
                 vm={vm}
                 row={rows[vm.id] ?? {}}
                 disabled={submitting}
-                onGenerate={() => void generate(vm.id)}
+                onGenerate={() => void generate(vm)}
               />
             ))}
           </ul>
@@ -121,7 +133,7 @@ export function SiwcBatch() {
               ? '正在读取槽位…'
               : dash.error
                 ? `读取槽位失败：${dash.error.message}`
-                : '没有空的 GPT 槽，请先在“上线一台”里新建。'}
+                : '没有待授权的 GPT 槽，可在“上线一台”里新建。'}
           </p>
         )}
       </section>
@@ -181,16 +193,21 @@ function SlotRow({
   onGenerate: () => void
 }) {
   const allowed = canSignIn(vm)
+  const second = row.pendingCodex ?? pendingCodex(vm)
+  const reauth = vm.siwc?.refresh_error === 'reauth_required'
   return (
     <li className='space-y-2 px-3 py-2.5'>
       <div className='flex flex-wrap items-center gap-2'>
         <span className='text-sm font-medium'>{vm.name || vm.id}</span>
         <NodeChip nodeId={vm.node_id} />
+        {vm.siwc?.email ? (
+          <span className='text-xs break-all'>{vm.siwc.email}</span>
+        ) : null}
         <div className='ms-auto'>
-          {row.done ? (
+          {row.done || vm.use_siwc ? (
             <span className='inline-flex items-center gap-1 text-xs text-[color:var(--status-ok)]'>
               <Check className='size-3.5' aria-hidden='true' />
-              已上号{vm.siwc?.email ? ` · ${vm.siwc.email}` : ''}
+              已完成双授权
             </span>
           ) : allowed ? (
             <Button
@@ -200,14 +217,25 @@ function SlotRow({
               loading={row.busy}
               onClick={onGenerate}
             >
-              {row.link || row.error ? '重新生成' : '生成链接'}
+              {row.link || row.error
+                ? '重新生成'
+                : reauth
+                  ? '重新授权 SIWC'
+                  : second
+                    ? '继续 Codex OAuth'
+                    : '生成链接'}
             </Button>
           ) : (
             <span className='text-xs text-muted-foreground'>未绑出口</span>
           )}
         </div>
       </div>
-      {row.link ? <SiwcLinkActions link={row.link} /> : null}
+      {row.link ? (
+        <div className='flex flex-wrap items-center gap-2 text-xs'>
+          {row.link.step === 'codex' ? '2 · Codex OAuth' : '1 · SIWC'}
+          <SiwcLinkActions link={row.link} />
+        </div>
+      ) : null}
       {row.error ? (
         <p className='text-xs text-[color:var(--status-bad)]'>{row.error}</p>
       ) : null}

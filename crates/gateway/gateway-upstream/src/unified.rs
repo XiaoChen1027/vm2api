@@ -1702,6 +1702,9 @@ impl FailoverRunner {
                 m.attempt_count = attempt_idx as u32;
             });
             // A queued reservation can outlive the workspace that issued the response.
+            let use_siwc = vm_rec
+                .as_ref()
+                .is_some_and(|vm| crate::codex_uds::use_siwc_for_request(vm, &ctx.headers));
             let codex_account = vm_rec
                 .as_ref()
                 .and_then(|vm| vm.account_id.as_deref())
@@ -1716,6 +1719,7 @@ impl FailoverRunner {
                     }))
                 || codex_response_owner.is_some_and(|owner| {
                     target_channel != TargetChannel::CodexOAuth
+                        || owner.use_siwc != use_siwc
                         || owner.node_key != node.node_key
                         || owner.account_id.as_deref() != codex_account
                 })
@@ -2994,6 +2998,7 @@ impl FailoverRunner {
                     input_audio,
                     codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
                         CodexResponseOwner {
+                            use_siwc,
                             node_key: node.node_key.clone(),
                             account_id: codex_account.map(CompactString::from),
                             kernel_account: attempt_meta.codex_kernel_account.clone(),

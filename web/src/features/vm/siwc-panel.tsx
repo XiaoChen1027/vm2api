@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Copy, ExternalLink } from 'lucide-react'
@@ -62,25 +62,19 @@ function LinkCountdown({ expiresAt }: { expiresAt: number }) {
   )
 }
 
-/** 单台槽用 ChatGPT 登录：生成链接 → 粘贴完整回调地址 → 完成。 */
+/** 第一步保存 SIWC，第二步沿用同一槽和账号完成 Codex OAuth。 */
 export function SiwcPanel({
   vm,
   onCommitted,
 }: {
   vm: Vm
-  onCommitted?: (data: CommitResult, vmId: string, what: string) => void
+  onCommitted: (data: CommitResult) => Promise<void>
 }) {
   const qc = useQueryClient()
   const [agentName, setAgentName] = useState(SIWC_AGENT_NAME)
   const [link, setLink] = useState<SiwcLink | null>(null)
   const [callback, setCallback] = useState('')
 
-  useEffect(() => {
-    setLink(null)
-    setCallback('')
-  }, [vm.id])
-
-  // SIWC 账号不读额度，这里只更新槽位信息。
   const invalidate = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
@@ -90,7 +84,8 @@ export function SiwcPanel({
 
   const generate = useMutation({
     meta: { vmWrite: true },
-    mutationFn: () => generateSiwcLink(vm.id, agentName),
+    mutationFn: (step: SiwcLink['step']) =>
+      generateSiwcLink(vm.id, agentName, step),
     onSuccess: (next) => {
       setLink(next)
       setCallback('')
@@ -101,12 +96,14 @@ export function SiwcPanel({
   const exchange = useMutation({
     meta: { vmWrite: true },
     mutationFn: (target: SiwcLink) => exchangeSiwcCallback(target, callback),
-    onSuccess: async (data) => {
+    onSuccess: async (data, target) => {
       setLink(null)
       setCallback('')
+      if (target.step === 'codex') return onCommitted(data)
       await invalidate()
-      if (onCommitted) onCommitted(data, vm.id, '已完成 SIWC 上号')
-      else toast.success('已完成 SIWC 上号')
+      toast.success(
+        vm.use_siwc ? 'SIWC 已重新授权' : 'SIWC 已授权，请继续 Codex OAuth'
+      )
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -118,27 +115,48 @@ export function SiwcPanel({
         method: 'POST',
         body: '{}',
       }),
-    onSuccess: () => toast.success('已刷新 SIWC 凭证'),
+    onSuccess: () =>
+      toast.success(
+        vm.use_siwc && reauth ? '已刷新 Codex OAuth' : '已刷新凭证'
+      ),
     onError: (error: Error) => toast.error(error.message),
     onSettled: invalidate,
   })
 
   const busy = generate.isPending || exchange.isPending || refresh.isPending
   const siwc = vm.siwc
+  const reauth = siwc?.refresh_error === 'reauth_required'
+  const second = link?.step === 'codex'
 
   return (
     <div className='space-y-3'>
       {siwc ? (
         <div className='space-y-2 rounded-md border px-3 py-2.5'>
-          <StatusMark tone={siwcTone(vm)!} variant='pill' />
+          <StatusMark
+            tone={
+              reauth
+                ? { key: 'bad', cls: 'bad', text: 'SIWC · 需重新授权' }
+                : (siwcTone(vm) ?? {
+                    key: 'ok',
+                    cls: 'ok',
+                    text: 'SIWC + Codex OAuth · 已完成双授权',
+                  })
+            }
+            variant='pill'
+          />
           <dl className='grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs'>
             <dt className='text-muted-foreground'>账号</dt>
             <dd className='break-all'>{siwc.email || '—'}</dd>
             <dt className='text-muted-foreground'>上次刷新</dt>
             <dd>{fmtExpiresAt(siwc.refreshed_at)}</dd>
-            <dt className='text-muted-foreground'>Access 到期</dt>
+            <dt className='text-muted-foreground'>SIWC 到期</dt>
             <dd>{fmtExpiresAt(siwc.expires_at)}</dd>
           </dl>
+          {vm.use_siwc ? (
+            <p className='text-xs text-muted-foreground'>
+              Codex 客户端和额度查询使用 Codex OAuth，其他兼容请求使用 SIWC。
+            </p>
+          ) : null}
           {siwc.refresh_error === 'unavailable' ? (
             <p className='text-xs text-[color:var(--status-caution)]'>
               上次刷新没有成功，凭证已保留，可稍后重试。
@@ -148,31 +166,32 @@ export function SiwcPanel({
             <Button
               size='sm'
               variant='outline'
-              disabled={busy || siwc.refresh_error === 'reauth_required'}
+              disabled={busy || (reauth && !vm.use_siwc) || Boolean(link)}
               loading={refresh.isPending}
               onClick={() => refresh.mutate()}
             >
-              刷新凭证
+              {vm.use_siwc && reauth ? '刷新 Codex OAuth' : '刷新凭证'}
             </Button>
             <Button
               size='sm'
               variant='ghost'
-              disabled={busy}
-              loading={generate.isPending}
-              onClick={() => generate.mutate()}
+              disabled={busy || Boolean(link)}
+              loading={generate.isPending && generate.variables === 'siwc'}
+              onClick={() => generate.mutate('siwc')}
             >
-              重新授权
+              重新授权 SIWC
             </Button>
           </div>
           <p className='text-xs text-muted-foreground'>
-            满 7 天自动刷新。断开授权请到 ChatGPT
-            设置里操作，清除凭证只删除本机文件。
+            SIWC 凭证按需刷新。断开授权请到 ChatGPT
+            设置里操作，清除凭证会同时移除本槽的两套凭证。
           </p>
         </div>
       ) : (
         <>
           <p className='text-xs text-muted-foreground'>
-            用 ChatGPT 账号登录并保存授权。目前只上号，不参与调度。
+            第 1 步，使用 ChatGPT 账号授权 SIWC。第 2 步，使用同一账号完成 Codex
+            OAuth 后即可参与调度。
           </p>
           <div className='space-y-1'>
             <Label htmlFor='siwc-agent-name'>应用名</Label>
@@ -189,26 +208,50 @@ export function SiwcPanel({
             <Button
               size='sm'
               disabled={busy}
-              loading={generate.isPending}
-              onClick={() => generate.mutate()}
+              loading={generate.isPending && generate.variables === 'siwc'}
+              onClick={() => generate.mutate('siwc')}
             >
-              生成授权链接
+              生成 SIWC 授权链接
             </Button>
           )}
         </>
       )}
+      {siwc && !reauth && !link ? (
+        <div className='space-y-2'>
+          {!vm.use_siwc ? (
+            <p className='text-xs text-muted-foreground'>
+              第 2 步，请用上面的同一账号完成 Codex OAuth。
+            </p>
+          ) : null}
+          <Button
+            size='sm'
+            variant={vm.use_siwc ? 'outline' : 'default'}
+            disabled={busy}
+            loading={generate.isPending && generate.variables === 'codex'}
+            onClick={() => generate.mutate('codex')}
+          >
+            {vm.use_siwc ? '重新授权 Codex OAuth' : '继续 Codex OAuth'}
+          </Button>
+        </div>
+      ) : null}
       {link ? (
         <div className='space-y-2'>
           <SiwcLinkActions link={link} />
           <div className='space-y-1'>
-            <Label htmlFor='siwc-callback'>回调地址</Label>
+            <Label htmlFor='siwc-callback'>
+              {second ? 'Codex OAuth' : 'SIWC'} 回调地址
+            </Label>
             <Textarea
               id='siwc-callback'
               rows={3}
               value={callback}
               disabled={busy}
               onChange={(event) => setCallback(event.target.value)}
-              placeholder='http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+              placeholder={
+                second
+                  ? 'http://localhost:1455/auth/callback?code=...&state=...'
+                  : 'http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+              }
             />
           </div>
           <div className='flex flex-wrap items-center gap-2'>
@@ -218,15 +261,26 @@ export function SiwcPanel({
               loading={exchange.isPending}
               onClick={() => exchange.mutate(link)}
             >
-              完成授权
+              {second ? '完成双授权' : '完成 SIWC 授权'}
             </Button>
             <Button
               size='sm'
               variant='ghost'
               disabled={busy}
-              onClick={() => generate.mutate()}
+              onClick={() => generate.mutate(link.step)}
             >
               重新生成
+            </Button>
+            <Button
+              size='sm'
+              variant='ghost'
+              disabled={busy}
+              onClick={() => {
+                setLink(null)
+                setCallback('')
+              }}
+            >
+              取消
             </Button>
           </div>
           <p className='text-xs text-muted-foreground'>

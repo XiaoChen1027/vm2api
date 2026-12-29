@@ -8,7 +8,7 @@ import {
   verdictPrimaryView,
   type VerdictPrimaryView,
 } from '@/lib/health-verdict'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, pendingCodex } from '@/lib/vm-kind'
 
 export const MAIN_POOL_LABELS: Readonly<Record<MainPoolKind, string>> = {
   anthropic: 'Anthropic',
@@ -247,13 +247,13 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
-/** SIWC 槽只有「已上号」和「要重新授权」两种状态，都不参与调度。 */
+/** 未完成第二步的 SIWC 槽不可调度，双授权完成后走普通 Codex 状态。 */
 export function siwcTone(vm: Vm | undefined): StatusTone | null {
-  if (!vm?.siwc) return null
+  if (!vm?.siwc || vm.use_siwc) return null
   const [key, text, cls] =
     vm.siwc.refresh_error === 'reauth_required'
       ? (['bad', 'SIWC · 需重新授权', 'bad'] as const)
-      : (['off', 'SIWC · 已上号，不参与调度', 'off'] as const)
+      : (['off', 'SIWC · 待完成 Codex OAuth', 'off'] as const)
   return { key, text, label: text, cls }
 }
 
@@ -263,8 +263,8 @@ function transportFailTone(): StatusTone {
 
 export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
   // access token 一小时到期，用时再刷新；只有授权失效才算凭证坏了。
-  if (vm.siwc)
-    return vm.siwc.refresh_error === 'reauth_required'
+  if (pendingCodex(vm))
+    return vm.siwc?.refresh_error === 'reauth_required'
       ? { cls: 'bad', key: 'bad', text: '需重新授权', ms: null }
       : { cls: 'ok', key: 'ok', text: '有效', ms: null }
   if (!vm.has_token)
@@ -704,7 +704,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
  */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
   if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
-  if (vm?.siwc) return credExpiry(vm)
+  if (vm && pendingCodex(vm)) return credExpiry(vm)
   const base = accountStatus(vm)
   // 休息时段同理是调度意图（排班），不是凭证状态。
   if (base.key !== 'off' && base.key !== 'rest') return base
@@ -739,7 +739,7 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
  * 仅停用、无凭证、死票、不可调度归「不可用」。
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
-  if (!vm || vm.siwc) return 'unavailable'
+  if (!vm || pendingCodex(vm)) return 'unavailable'
   const v = enforcedVerdictView(vm)
   if (v) {
     if (v.availability === 'unavailable') return 'unavailable'
@@ -1157,7 +1157,7 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
  */
 export function accountUsable(vm: Vm | undefined): boolean {
   // Gemini host evidence does not establish generic pool availability.
-  if (vm?.gemini) return false
+  if (vm?.gemini || pendingCodex(vm)) return false
   return Boolean(vm?.has_token) && credentialStatus(vm).cls !== 'bad'
 }
 

@@ -14,6 +14,7 @@ import {
 } from '@/lib/gemini-account-status'
 import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
 import { healthBuckets, type HealthBucket } from '@/lib/vm-health'
+import { pendingCodex } from '@/lib/vm-kind'
 import {
   isRestrictedSchedule,
   poolStatus,
@@ -103,12 +104,12 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
   const env = vm.gemini
-  if (vm.siwc) {
+  if (pendingCodex(vm)) {
     return {
       kind: 'text',
       reason: 'vacant',
       title: '不读取额度',
-      detail: 'SIWC 账号不参与调度',
+      detail: '完成 Codex OAuth 后可查询额度',
     }
   }
   if (vmCredDead(vm) && !needsServiceFix(vm)) {
@@ -330,11 +331,13 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
-    if (vm.siwc) return poolStatus(vm).text
+    if (pendingCodex(vm)) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
   }
+  if (vm.use_siwc && vm.siwc?.refresh_error === 'reauth_required')
+    return 'SIWC 需重新授权，Codex OAuth 仍可用'
   const quota = slotQuota(vm, now)
   if (
     quota.kind === 'readings' &&
@@ -358,6 +361,12 @@ export type SlotAction =
 /** 这台槽眼下最该做的一步；没有就放调度开关。权限由界面判断。 */
 export function slotAction(vm: Vm): SlotAction {
   const state = vmListState(vm)
+  if (
+    state === 'normal' &&
+    vm.use_siwc &&
+    vm.siwc?.refresh_error === 'reauth_required'
+  )
+    return { kind: 'reauth', label: '重新授权 SIWC' }
   if (state === 'normal') return { kind: 'switch' }
   if (state === 'restricted') {
     if (isOccupied(vm)) return { kind: 'occupancy', label: '查看占位' }
@@ -391,10 +400,10 @@ export function slotAction(vm: Vm): SlotAction {
           : '管理环境',
     }
   }
-  if (vm.siwc) {
-    return vm.siwc.refresh_error === 'reauth_required'
+  if (pendingCodex(vm)) {
+    return vm.siwc?.refresh_error === 'reauth_required'
       ? { kind: 'reauth', label: '重新授权' }
-      : { kind: 'detail', label: '查看账号' }
+      : { kind: 'reauth', label: '继续 Codex OAuth' }
   }
   if (!vm.has_token) return { kind: 'reauth', label: '绑定凭证' }
   if (needsServiceFix(vm)) return { kind: 'service', label: '恢复服务' }

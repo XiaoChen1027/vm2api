@@ -790,7 +790,7 @@ pub(crate) mod admin_refresh_tests {
     }
 
     #[tokio::test]
-    async fn clear_drops_a_chatgpt_sign_in_file_and_metadata() {
+    async fn siwc_pairing_updates_the_panel_and_clear_drops_both_grants() {
         let dir = std::env::temp_dir().join(format!(
             "vm2-panel-siwc-clear-{}",
             std::time::SystemTime::now()
@@ -800,7 +800,8 @@ pub(crate) mod admin_refresh_tests {
         ));
         let slot_dir = dir.join("vms").join("vm-c-01");
         std::fs::create_dir_all(&slot_dir).unwrap();
-        let cx = make_ctx(&dir, Arc::new(StubCredRt::with_codex(Ok(json!({})))));
+        let rt = Arc::new(StubCredRt::with_codex(Ok(json!({}))));
+        let cx = make_ctx(&dir, rt.clone());
         let vm = json!({
             "id": "vm-c-01",
             "platform": "openai",
@@ -815,18 +816,45 @@ pub(crate) mod admin_refresh_tests {
         assert_eq!(summary["email"], json!("a@example.invalid"));
         assert_eq!(summary["has_token"], json!(false));
         assert_eq!(summary["has_refresh"], json!(false));
+        assert_eq!(summary["use_siwc"], false);
+        super::super::import::finalize_codex_credential_commit(
+            &cx,
+            "vm-c-01",
+            &vm,
+            &json!({}),
+            "",
+            "admin".into(),
+            "codex_oauth".into(),
+            &mut json!({"source": "siwc", "vm": summary}),
+        );
+        assert!(rt.calls.lock().unwrap().is_empty());
+        assert!(rt.cleared.lock().unwrap().is_empty());
+        let mut vm = vm;
+        vm["codex"]["use_siwc"] = json!(true);
+        vm["codex"]["has_access"] = json!(true);
+        vm["codex"]["has_refresh"] = json!(true);
+        let summary = crate::handlers::slots::summary::summarize_vm(&vm, 0.0);
+        let view =
+            crate::handlers::slots::view::enrich_vm(&summary, &Default::default(), "admin", 0.0);
+        assert_eq!(view["use_siwc"], true);
+        assert_eq!(view["has_token"], true);
+        assert_eq!(view["siwc"], vm["codex"]["siwc"]);
         let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
             unreachable!()
         };
         cx.lc.deps.store.write("vm-c-01", &record).unwrap();
         let file = slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE);
+        let codex_file = slot_dir.join("codex-credentials.json");
         std::fs::write(&file, "{}").unwrap();
+        std::fs::write(&codex_file, "{}").unwrap();
 
         let res = super::super::clear::clear_locked(&cx, "vm-c-01", false, None, "admin").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!file.exists());
+        assert!(!codex_file.exists());
         let after = cx.read("vm-c-01").unwrap();
         assert_eq!(after["codex"].get("siwc"), None);
+        assert_eq!(after["codex"].get("use_siwc"), None);
         assert_eq!(after["codex"]["installation_id"], json!("iid"));
         assert_eq!(after["unschedulable"]["reason"], json!("no_credential"));
         let summary = crate::handlers::slots::summary::summarize_vm(&after, 0.0);
