@@ -68,7 +68,7 @@ COPY VERSION CHANGELOG.md ./
 # release asks the host maintenance service to follow it (docs/gemini-maintenance.md).
 ARG OFFICIAL_RELEASE=
 RUN printf '%s\n' "${OFFICIAL_RELEASE}" > OFFICIAL_RELEASE
-COPY THIRD_PARTY_NOTICES.txt ./
+COPY LICENSE THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
