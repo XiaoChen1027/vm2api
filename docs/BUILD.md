@@ -13,7 +13,7 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share
 2. 更换组件时，将完整资产集发布到新的不可变 payload prerelease，保持非 Latest。逐项更新变更成员的大小与 SHA-256，其余保留旧 pin。`--pin` 只用于已完整核验的独立 staging；用 `--check` 校验，`--stage <目录>` 导出发布附件。
 3. CRAG 在独立供应仓构建。vm2api 不检出或编译 CRAG 源码，只消费公开的 `payload-YYYY.MM.DD-crag-X.Y.Z` Release：签名加密的 `crag-v2-licensed-amd64.tar.gz` 含原生 CRAG、原版 Claude Code（`2.1.321`）和校验材料。`release` 固定出厂 wrapper/helper 下载源，`crag_release` 固定面板默认拉取的 CRAG 版本（当前 `5.0.0`）。
 4. 如有二进制变更，提交新清单及构建来源。应用 `VERSION` / `CHANGELOG.md` 单独做版本提交；按改动范围验证，并遵守分支必过检查后合并。日常 CI 自动择项；全量回归（`full=true`）与独立 ARM 烟测（`arm64=true`）仅按需启用。tag 只指向包含版本提交的云端合并结果，不移动已有 tag，也不引用尚不可下载的 payload。
-5. `release` 工作流必须完成全部 amd64 payload 资产、ARM64 helper、amd64/arm64 控制面镜像及多架构 manifest。必要时在同一不可变 tag 上手动触发 `gh workflow run release.yml --ref v<VERSION>`。不等待 CI 检查不等于省略发布构建。
+5. `release` 工作流必须完成全部 amd64 payload 资产、ARM64 helper、amd64/arm64 控制面镜像及多架构 manifest。它只接受 `main` 上的 `v<VERSION>` tag 推送，不提供手动发布入口。不等待 CI 检查不等于省略发布构建。
 6. 核对完整附件、`payload.json`、`SHA256SUMS`、构建来源与两种镜像架构，再确认正式版与 Latest。发布与部署是独立操作：未部署、未重启不得记为生产验收；槽内已有选择/缓存仍需另行排空并通过内核安装流程激活，不能用出厂文件证明运行中 CLI 已更新。
 
 v1.5 基线全量 payload 纳入 Codex kernel `0.4.10`、`cli-node`、CRAG `5.0.0`（内嵌 Claude `2.1.321`）与 `crag-debian13` `1.1.0`，不混入本地并行工作区产物。
@@ -66,8 +66,6 @@ git push origin v1.5.006
 > Rust 二进制 `kin-gateway` / `kin-proxy` 随仓库源码在 Docker 多阶段构建或本机编译，**不进** `deploy/payload.json`。控制面只启动 `kin-gateway`（调度器内嵌在进程里）。节点接入是 amd64 静态 `kin-proxy slot-gate`：控制面每请求一条 TLS 连接直达节点槽位。
 >
 > 旧版本的 Go 程序 `kin-worker`、`kin-slot-gate` 不再随 payload、镜像和 Release 附件分发。回滚到旧版本（如 `v2.0.268`、`v2.0.257`）时由旧版镜像自带。
-
-没有 tag、只点 workflow_dispatch 时，产物进 artifact，不会建 Release。
 
 控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-proxy`，Rust 1.98.0），amd64 payload 按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像下发给 amd64 集群节点的 `kin-proxy` 取自 payload 的 `bin/kin-egress`。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
