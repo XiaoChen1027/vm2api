@@ -66,9 +66,6 @@ const NotifyDetails = lazy(() =>
 const BackupRecords = lazy(() =>
   import('./backup-records').then((m) => ({ default: m.BackupRecords }))
 )
-const AboutPane = lazy(() =>
-  import('./about-pane').then((m) => ({ default: m.AboutPane }))
-)
 
 function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
   switch (row.slot) {
@@ -106,8 +103,6 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return <NotifyDetails />
     case 'backup-records':
       return <BackupRecords />
-    case 'about':
-      return <AboutPane />
   }
 }
 

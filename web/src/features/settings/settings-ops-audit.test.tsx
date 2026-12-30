@@ -11,7 +11,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { databaseMetricsQueryOptions } from '@/features/database/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { AboutPane } from './about-pane'
 import { BackupRecords } from './backup-records'
 import {
   backupActionDisabled,
@@ -999,7 +998,7 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
     expect(html).toContain('<th scope="col"')
   })
 
-  it('renders BackupRecords destructive-outline triggers with aria-labels and AboutPane fallback command', () => {
+  it('renders BackupRecords destructive-outline triggers with aria-labels', () => {
     const backupHtml = renderWithClient(<BackupRecords />, (client) => {
       client.setQueryData(backupConfigQueryOptions().queryKey, {
         config: { enabled: true, interval_hours: 24, retention: 7 },
@@ -1031,9 +1030,5 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
     expect(backupHtml).toContain('aria-label="恢复备份 bak-1"')
     expect(backupHtml).toContain('aria-label="删除备份 bak-1"')
     expect(backupHtml).toContain('border-destructive/45')
-
-    const aboutHtml = renderWithClient(<AboutPane />)
-    expect(aboutHtml).toContain('复制命令')
-    expect(aboutHtml).toContain('sudo bash -s -- upgrade')
   })
 })

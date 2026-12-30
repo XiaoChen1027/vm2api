@@ -2,7 +2,6 @@ import { Link } from '@tanstack/react-router'
 import { hasPanelView } from '@/config/nav'
 import {
   ChevronsUpDown,
-  Info,
   ListChecks,
   LogOut,
   Settings,
@@ -93,20 +92,12 @@ export function NavUser({ user, views }: NavUserProps) {
                   </Link>
                 </DropdownMenuItem>
                 {canSettings && (
-                  <>
-                    <DropdownMenuItem asChild>
-                      <Link to='/settings'>
-                        <Settings />
-                        设置
-                      </Link>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem asChild>
-                      <Link to='/settings/$tab' params={{ tab: 'about' }}>
-                        <Info />
-                        关于 / 更新
-                      </Link>
-                    </DropdownMenuItem>
-                  </>
+                  <DropdownMenuItem asChild>
+                    <Link to='/settings'>
+                      <Settings />
+                      设置
+                    </Link>
+                  </DropdownMenuItem>
                 )}
                 {canUsers && (
                   <DropdownMenuItem asChild>

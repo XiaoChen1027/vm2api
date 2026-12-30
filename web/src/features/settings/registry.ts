@@ -10,7 +10,6 @@ import {
   Forward,
   Gauge,
   HardDrive,
-  Info,
   Link2,
   MessageSquare,
   Network,
@@ -54,7 +53,6 @@ export type SlotId =
   | 'forward-endpoints'
   | 'notify-channels'
   | 'backup-records'
-  | 'about'
 
 type RowBase = {
   label: string
@@ -1987,13 +1985,6 @@ const SYSTEM: readonly SettingPage[] = [
         }),
       ]),
     ],
-    more: [],
-  },
-  {
-    id: 'about',
-    label: '关于',
-    icon: Info,
-    basic: [G('版本', [X('版本与更新', '@about', 'about')])],
     more: [],
   },
 ]

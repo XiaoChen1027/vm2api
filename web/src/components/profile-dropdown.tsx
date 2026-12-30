@@ -63,16 +63,9 @@ export function ProfileDropdown() {
             <Link to='/account'>账号安全</Link>
           </DropdownMenuItem>
           {canSettings && (
-            <>
-              <DropdownMenuItem asChild>
-                <Link to='/settings'>设置</Link>
-              </DropdownMenuItem>
-              <DropdownMenuItem asChild>
-                <Link to='/settings/$tab' params={{ tab: 'about' }}>
-                  关于 / 更新
-                </Link>
-              </DropdownMenuItem>
-            </>
+            <DropdownMenuItem asChild>
+              <Link to='/settings'>设置</Link>
+            </DropdownMenuItem>
           )}
           {canUsers && (
             <DropdownMenuItem asChild>

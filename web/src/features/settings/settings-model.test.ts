@@ -214,7 +214,11 @@ describe('settings registry', () => {
   })
 
   it('sends old tabs to their new place and falls back on unknown ones', () => {
+    expect(
+      SCOPES.flatMap((scope) => scope.pages.map((page) => page.id))
+    ).not.toContain('about')
     for (const [tab, next] of [
+      ['about', DEFAULT_SETTINGS_TAB],
       ['pool', 'anthropic-scheduler'],
       ['sticky', 'anthropic-session'],
       ['openai', 'openai-scheduler'],

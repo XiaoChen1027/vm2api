@@ -53,7 +53,7 @@ it.skipIf(process.platform === 'win32')(
       const fetcher = join(dir, 'scripts/fetch-default-gemini.py')
       fs.writeFileSync(
         join(dir, 'curl'),
-        '#!/bin/sh\necho "echo downloaded" > "$4"\n',
+        '#!/bin/sh\necho \'echo "downloaded $*"\' > "$4"\n',
         { mode: 0o755 }
       )
       fs.writeFileSync(installer, 'echo "local $*"\n')
@@ -81,7 +81,8 @@ it.skipIf(process.platform === 'win32')(
 
       fs.rmSync(join(dir, '.git'), { recursive: true })
       fs.rmSync(version)
-      expect(run().stdout.trim()).toBe('downloaded')
+      fs.writeFileSync(installer, 'echo "old $*"\n')
+      expect(run().stdout.trim()).toBe(`downloaded prepare-gemini --dir ${dir}`)
       expect(fs.readFileSync(version, 'utf8')).toBe('2.0.238\n')
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })

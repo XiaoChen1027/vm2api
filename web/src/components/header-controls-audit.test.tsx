@@ -399,7 +399,7 @@ function findElement(
 }
 
 describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
-  it('hides settings, about/update, and users entries in ProfileDropdown for non-admin roles', () => {
+  it('hides settings and users entries in ProfileDropdown for non-admin roles', () => {
     mockAuthState.user = 'alice'
     mockAuthState.me = {
       user: 'alice',
@@ -428,7 +428,7 @@ describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
     expect(html).toContain('root')
     expect(html).toContain('账号安全')
     expect(html).toContain('>设置<')
-    expect(html).toContain('关于 / 更新')
+    expect(html).not.toContain('关于 / 更新')
     expect(html).toContain('>用户<')
   })
 

@@ -3,7 +3,6 @@ import { Link } from '@tanstack/react-router'
 import { hasPanelView } from '@/config/nav'
 import {
   ChevronRight,
-  Info,
   LogOut,
   Monitor,
   Search,
@@ -39,9 +38,6 @@ function pageGroups(me: Me): NavGroup[] {
         { title: '账号安全', url: '/account', icon: ShieldCheck },
         ...(hasPanelView(me.views, 'users')
           ? [{ title: '用户', url: '/users', icon: Users }]
-          : []),
-        ...(hasPanelView(me.views, 'settings')
-          ? [{ title: '关于 / 更新', url: '/settings/about', icon: Info }]
           : []),
       ],
     },
