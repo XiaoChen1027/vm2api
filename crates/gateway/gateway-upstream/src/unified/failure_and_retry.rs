@@ -1,5 +1,6 @@
 //! Pre-commit failure classification, attempt diagnostics, failover resolution, terminal error rendering, and retry helpers.
 
+use super::codex_ws_fallback::ZeroOutputFailure;
 use super::{
     Arc, BTreeMap, Bytes, CanonicalStreamError, CcEchoHeaders, CodexOverload, CompactString,
     DebugOutboundCapture, Duration, ErrorClass, ExtraBillingUsage, FailoverConfig, FailureReport,
@@ -561,14 +562,28 @@ impl PendingAttemptFailure {
         self
     }
 
-    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
-    /// tier: one long silent step must not ban a healthy account.
-    pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
-        self.error_class = ErrorClass::Transport;
-        self.retry_after_sec = Some(cooldown_sec);
-        self.scheduler_signature = Some(CompactString::const_new(
-            super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
-        ));
+    pub(super) fn with_codex_zero_output_failure(
+        mut self,
+        failure: ZeroOutputFailure,
+        has_backup_candidate: bool,
+    ) -> Self {
+        match failure {
+            ZeroOutputFailure::InvalidResponse => {
+                // A local decode failure on a successful response says nothing about account health.
+                // The HTTP resend has already been considered. Avoid waiting for the same slot.
+                self.error_class = ErrorClass::RequestProtocol;
+                self.retry_same_account = false;
+                self.canonical.retryable &= has_backup_candidate;
+            }
+            ZeroOutputFailure::Stall(sec) => {
+                self.error_class = ErrorClass::Transport;
+                self.retry_after_sec = Some(sec);
+                self.scheduler_signature = Some(CompactString::const_new(
+                    super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
+                ));
+            }
+            ZeroOutputFailure::Transport => {}
+        }
         self
     }
 

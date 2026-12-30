@@ -5508,8 +5508,7 @@ fn assert_history_missing(outcome: UnifiedExecutionOutcome, runner: &FailoverRun
     assert_eq!(runner.engine().health().active_leases, 0);
 }
 
-#[tokio::test]
-async fn siwc_and_codex_cannot_resume_each_others_responses_on_the_same_slot() {
+fn siwc_runner(url: String) -> (FailoverRunner, ApiKeyAuthRecord) {
     use crate::{SelectedSubKey, SiwcProvider};
     struct Grant;
     #[async_trait::async_trait]
@@ -5528,8 +5527,6 @@ async fn siwc_and_codex_cannot_resume_each_others_responses_on_the_same_slot() {
             })
         }
     }
-    let seen = Arc::default();
-    let (url, server) = history_server(Arc::clone(&seen)).await;
     let (runner, mut key, _) = codex_two_slot_runner_with_routing(
         url.clone(),
         url,
@@ -5539,6 +5536,74 @@ async fn siwc_and_codex_cannot_resume_each_others_responses_on_the_same_slot() {
     );
     assert!(runner.codex_client().siwc.set(Arc::new(Grant)).is_ok());
     key.allowed_vms = vec!["cvm-a".into()];
+    (runner, key)
+}
+
+#[tokio::test]
+async fn siwc_decodes_sse_without_content_type_for_stream_and_json_clients() {
+    let (url, server) = spawn_qa_mock_server(|req| async move {
+        use http_body_util::BodyExt;
+        assert_eq!(req.uri().path(), "/v1/responses");
+        assert_eq!(req.headers()["accept"], "text/event-stream");
+        let raw = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["stream"], true);
+        let sse = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_siwc\"}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+        );
+        http::Response::new(http_body_util::Full::new(Bytes::from(sse)))
+    })
+    .await;
+    let (runner, key) = siwc_runner(url);
+    let mut turn = codex_audio_request(&key, "siwc-stream", "gpt-6.3-astra", false);
+    turn.headers.insert("user-agent", HeaderValue::from_static(
+        "deepseek-harness/0.3.0-rc.3 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/desktop",
+    ));
+    let text = history_success(runner.execute_unified(turn).await.unwrap()).await;
+    assert!(
+        text.contains("hello") && text.contains("response.completed"),
+        "{text}"
+    );
+
+    let mut turn = history_turn(&key, "siwc-json", None);
+    turn.raw_body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hi","stream":false}"#);
+    let UnifiedExecutionOutcome::Immediate(resp) = runner.execute_unified(turn).await.unwrap()
+    else {
+        panic!("expected JSON response");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["usage"]["output_tokens"], 1);
+    assert_eq!(body["output"][0]["content"][0]["text"], "hello");
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_respects_an_explicit_json_content_type() {
+    let (url, server) = spawn_qa_mock_server(|req| async move {
+        use http_body_util::BodyExt;
+        req.into_body().collect().await.unwrap();
+        http::Response::builder()
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(Bytes::from_static(
+                br#"{"id":"resp_json","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+    let (runner, key) = siwc_runner(url);
+    let turn = history_turn(&key, "siwc-explicit-json", None);
+    let text = history_success(runner.execute_unified(turn).await.unwrap()).await;
+    assert!(text.contains("response.completed"), "{text}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_and_codex_cannot_resume_each_others_responses_on_the_same_slot() {
+    let seen = Arc::default();
+    let (url, server) = history_server(Arc::clone(&seen)).await;
+    let (runner, key) = siwc_runner(url);
     let turn = |codex, id, previous| {
         let mut ctx = history_turn(&key, id, previous);
         if codex {

@@ -16,6 +16,7 @@ const COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.c
 
 const RATE_LIMITS: &str = "event: response\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":37}}}\n\n";
 const METADATA: &str = "event: response\ndata: {\"type\":\"codex.response.metadata\",\"headers\":{\"x-codex-turn-state\":\"s\"}}\n\n";
+const BAD_JSON: &str = "event: response\ndata: bad-json\n\n";
 /// Commits the stream without any text.
 const SEARCHING: &str = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\"}}\n\n";
 
@@ -23,6 +24,7 @@ const SEARCHING: &str = "event: response.output_item.added\ndata: {\"type\":\"re
 enum Turn {
     /// HTTP 502 before the first upstream event.
     WsBroken,
+    InvalidJsonBody,
     /// These frames, then the connection is lost.
     Reset(&'static [&'static str]),
     /// These frames, then a clean end with this `x-kin-stream-error` trailer (none when empty).
@@ -146,6 +148,7 @@ fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
             );
         }
         Turn::Hang => unreachable!("never answered"),
+        Turn::InvalidJsonBody => return full(StatusCode::OK, "bad-json"),
         Turn::Trailer(frames, code) if negotiated => {
             let mut trailers = HeaderMap::new();
             trailers.insert("x-tap-turn-timing", HeaderValue::from_static("{}"));
@@ -318,6 +321,9 @@ async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() 
         (Turn::Reset(&[CREATED]), 1),
         (Turn::Reset(&[CREATED, RATE_LIMITS, METADATA]), 1),
         (Turn::Trailer(&[CREATED], "ws_reset"), 1),
+        (Turn::Stall(&[CREATED, BAD_JSON]), 1),
+        (Turn::Trailer(&["data: bad-json"], ""), 1),
+        (Turn::InvalidJsonBody, 1),
     ] {
         let kernel = Kernel::spawn(vec![
             first,
@@ -341,6 +347,100 @@ async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() 
         assert!(run(&runner, &engine, "ws-2").await.is_some());
         assert_eq!(kernel.transports()[2..], ["http"]);
     }
+}
+
+#[tokio::test]
+async fn invalid_json_before_output_preserves_the_error_and_keeps_the_only_slot_available() {
+    let bad = Turn::Stall(&[CREATED, BAD_JSON]);
+    let kernel = Kernel::spawn(vec![bad, bad, bad, Turn::Complete]);
+    let (runner, engine, _, logs) =
+        codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-json", 180_000);
+    for id in ["bad-1", "bad-2"] {
+        assert!(run(&runner, &engine, id).await.is_none());
+        let nodes = engine.live_snapshot().nodes;
+        assert_eq!(nodes[0].node_cooldown_until_ms, 0);
+        assert_eq!(nodes[0].consecutive_failures, 0);
+        assert!(!nodes[0].restricted);
+        let rows = logs.usage.lock().unwrap();
+        let row = rows.last().unwrap();
+        assert_eq!(row.status, Some(502));
+        assert_eq!(row.upstream_status, Some(200));
+        assert_eq!(row.error_code.as_deref(), Some("upstream_decode_error"));
+        assert_eq!(
+            row.error_message.as_deref(),
+            Some("invalid upstream JSON frame: expected value at line 1 column 1")
+        );
+    }
+    assert!(run(&runner, &engine, "ok").await.is_some());
+    assert_eq!(
+        kernel.transports(),
+        ["prefer_websocket", "http", "http", "http"]
+    );
+}
+
+#[tokio::test]
+async fn invalid_json_can_switch_to_a_real_backup_after_the_http_resend() {
+    let bad = Kernel::spawn(vec![Turn::Stall(&[BAD_JSON]); 2]);
+    let good = Kernel::spawn(vec![Turn::Complete]);
+    let slots = [
+        ("cvm-json-1", bad.sock.as_path()),
+        ("cvm-json-2", good.sock.as_path()),
+    ];
+    let (runner, engine, _, _) = codex_uds_runner_for_slots(&bad.root, &slots, json!({}), 180_000);
+    let text = run(&runner, &engine, "switch").await.expect("stream");
+    assert!(text.contains("response.completed"), "{text}");
+    assert_eq!(bad.transports(), ["prefer_websocket", "http"]);
+    assert_eq!(good.transports(), ["http"]);
+    assert!(engine.live_snapshot().nodes.iter().all(|n| !n.restricted));
+}
+
+#[tokio::test]
+async fn nonstream_invalid_json_retries_only_before_output_or_hosted_tools() {
+    for (frames, retry) in [
+        (&[CREATED, BAD_JSON], true),
+        (&[TEXT, BAD_JSON], false),
+        (&[SEARCHING, BAD_JSON], false),
+    ] {
+        let kernel = Kernel::spawn(vec![Turn::Stall(frames), Turn::Complete]);
+        let (runner, engine, _, _) = codex_uds_runner_for_slot(
+            &kernel.root,
+            &kernel.sock,
+            json!({}),
+            "cvm-json-post",
+            180_000,
+        );
+        let mut req = responses_sse_request("json-post");
+        req.raw_body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":false}"#);
+        let UnifiedExecutionOutcome::Immediate(resp) = runner.execute_unified(req).await.unwrap()
+        else {
+            panic!("expected JSON response");
+        };
+        wait_until_zero_leases(&engine, 3000).await;
+        if retry {
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(kernel.transports(), ["prefer_websocket", "http"]);
+        } else {
+            assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(kernel.transports(), ["prefer_websocket"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_upstream_decode_error_is_still_a_server_failure() {
+    let kernel = Kernel::spawn(vec![Turn::Stall(&[
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"upstream_decode_error\",\"message\":\"server failed\"}}\n\n",
+    ])]);
+    let (runner, engine, _, _) = codex_uds_runner_for_slot(
+        &kernel.root,
+        &kernel.sock,
+        json!({}),
+        "cvm-explicit",
+        180_000,
+    );
+    assert!(run(&runner, &engine, "explicit").await.is_none());
+    assert_eq!(kernel.transports(), ["prefer_websocket"]);
+    assert!(engine.live_snapshot().nodes[0].node_cooldown_until_ms > engine.now_ms());
 }
 
 #[tokio::test]

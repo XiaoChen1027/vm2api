@@ -770,6 +770,23 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+impl AttemptDiagnostics {
+    fn decode_error(&mut self, error: DecodeError, retryable: bool) -> CanonicalStreamError {
+        // Keep local JSON failures distinct from a provider error with the same wire code.
+        if matches!(error, DecodeError::InvalidJson(_)) {
+            self.stream_transport_error =
+                Some(crate::error::UpstreamTransportKind::InvalidResponse);
+        }
+        CanonicalStreamError {
+            code: CompactString::const_new("upstream_decode_error"),
+            message: error.to_string(),
+            status: 502,
+            retryable,
+            is_context_length_exceeded: false,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
@@ -857,19 +874,12 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
             retryable: true,
             is_context_length_exceeded: false,
         })?;
-        let decode_err = |message: String| CanonicalStreamError {
-            code: CompactString::const_new("upstream_decode_error"),
-            message,
-            status: 502,
-            retryable: true,
-            is_context_length_exceeded: false,
-        };
         let body = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
+            .map_err(|e| diagnostics.decode_error(e.into(), true))?;
         diagnostics.observe_body(&body);
         initial_extra_billing.merge_from_json(&body);
         let evs = decode_upstream_json_events(decoder, &body, upstream_model)
-            .map_err(|e| decode_err(e.to_string()))?;
+            .map_err(|e| diagnostics.decode_error(e, true))?;
         observe_events(&evs, decoder, &initial_extra_billing, &mut cancel_state);
         return Ok((
             evs,
@@ -921,12 +931,8 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                         initial_extra_billing.maybe_merge_raw_str(&data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
-                            .map_err(|e| CanonicalStreamError {
-                                code: CompactString::const_new("upstream_decode_error"),
-                                message: e.to_string(),
-                                status: 502,
-                                retryable: !responses_output_started(decoder),
-                                is_context_length_exceeded: false,
+                            .map_err(|e| {
+                                diagnostics.decode_error(e, !responses_output_started(decoder))
                             })?;
                     }
                 } else {
@@ -1009,12 +1015,8 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                         initial_extra_billing.maybe_merge_raw_str(&data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
-                            .map_err(|e| CanonicalStreamError {
-                                code: CompactString::const_new("upstream_decode_error"),
-                                message: e.to_string(),
-                                status: 502,
-                                retryable: !responses_output_started(decoder),
-                                is_context_length_exceeded: false,
+                            .map_err(|e| {
+                                diagnostics.decode_error(e, !responses_output_started(decoder))
                             })?;
                     }
                 }
@@ -1217,15 +1219,8 @@ pub(super) async fn collect_full_response_from_upstream(
             retryable: true,
             is_context_length_exceeded: false,
         })?;
-        let decode_err = |message: String| CanonicalStreamError {
-            code: CompactString::const_new("upstream_decode_error"),
-            message,
-            status: 502,
-            retryable: true,
-            is_context_length_exceeded: false,
-        };
         let val = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
+            .map_err(|e| diagnostics.decode_error(e.into(), true))?;
         diagnostics.observe_body(&val);
         extra_billing.merge_from_json(&val);
         cancel_state.extra_billing = extra_billing.clone();
@@ -1239,7 +1234,7 @@ pub(super) async fn collect_full_response_from_upstream(
             }
         }
         let evs = decode_upstream_json_events(decoder, &val, upstream_model)
-            .map_err(|e| decode_err(e.to_string()))?;
+            .map_err(|e| diagnostics.decode_error(e, true))?;
         push_batch(
             evs,
             &mut restorer,
@@ -1301,13 +1296,7 @@ pub(super) async fn collect_full_response_from_upstream(
                     extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
-                        .map_err(|e| CanonicalStreamError {
-                            code: CompactString::const_new("upstream_decode_error"),
-                            message: e.to_string(),
-                            status: 502,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        })?;
+                        .map_err(|e| diagnostics.decode_error(e, false))?;
                 }
                 cancel_state.extra_billing = extra_billing.clone();
             } else {
@@ -1375,13 +1364,7 @@ pub(super) async fn collect_full_response_from_upstream(
                     cancel_state.extra_billing = extra_billing.clone();
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
-                        .map_err(|e| CanonicalStreamError {
-                            code: CompactString::const_new("upstream_decode_error"),
-                            message: e.to_string(),
-                            status: 502,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        })?;
+                        .map_err(|e| diagnostics.decode_error(e, false))?;
                 }
             }
             decoder

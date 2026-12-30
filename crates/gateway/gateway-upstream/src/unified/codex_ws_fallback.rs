@@ -147,11 +147,13 @@ pub(super) fn is_ws_transport_failure(status: StatusCode, headers: &HeaderMap, b
     body["error"]["code"] == "upstream_transport" && body["error"]["message"] != "request cancelled"
 }
 
-/// A Codex body that broke or went idle before any output reached the client.
+/// A Codex body failure before the first output or hosted tool call.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ZeroOutputFailure {
-    /// Set for an idle timeout after `response.created`: the node cooldown, 0 below the threshold.
-    pub(super) stall_cooldown_sec: Option<u64>,
+pub(super) enum ZeroOutputFailure {
+    InvalidResponse,
+    /// Idle timeout after `response.created`, with cooldown seconds (0 below the threshold).
+    Stall(u64),
+    Transport,
 }
 
 impl FailoverRunner {
@@ -173,11 +175,12 @@ impl FailoverRunner {
         if ws_hop {
             cool_slot_ws_at(self.codex_ws_recovery(), slot_id, Instant::now());
         }
-        let stalled =
-            kind == UpstreamTransportKind::IdleTimeout && decoder.responses_response_id().is_some();
-        Some(ZeroOutputFailure {
-            stall_cooldown_sec: stalled
-                .then(|| fallback.count_stall(node_key, self.engine().now_ms())),
+        Some(match kind {
+            UpstreamTransportKind::InvalidResponse => ZeroOutputFailure::InvalidResponse,
+            UpstreamTransportKind::IdleTimeout if decoder.responses_response_id().is_some() => {
+                ZeroOutputFailure::Stall(fallback.count_stall(node_key, self.engine().now_ms()))
+            }
+            _ => ZeroOutputFailure::Transport,
         })
     }
 

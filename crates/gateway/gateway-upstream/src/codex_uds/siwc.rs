@@ -183,6 +183,13 @@ impl CodexUdsClient {
                     response.status
                 )));
             }
+            // SIWC always requests a stream, but /v1/responses can omit its media type.
+            if response.status == StatusCode::OK {
+                response
+                    .headers
+                    .entry(CONTENT_TYPE)
+                    .or_insert(HeaderValue::from_static("text/event-stream"));
+            }
             response
                 .headers
                 .insert("x-codex-transport", HeaderValue::from_static("http-sse"));

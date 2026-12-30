@@ -4832,8 +4832,6 @@ impl FailoverRunner {
                                     )
                                 })
                                 .flatten();
-                            let codex_stall_cooldown_sec =
-                                codex_zero_output.and_then(|f| f.stall_cooldown_sec);
                             if codex_zero_output.is_some()
                                 && codex_ws_hop
                                 && codex_http_fallback.claim(deadline)
@@ -5073,8 +5071,9 @@ impl FailoverRunner {
                                 force_non_retryable
                                     || diagnostics.anthropic_retry_veto == Some(true),
                             );
-                            if let Some(sec) = codex_stall_cooldown_sec {
-                                pending = pending.with_codex_zero_output_stall(sec);
+                            if let Some(failure) = codex_zero_output {
+                                pending = pending
+                                    .with_codex_zero_output_failure(failure, has_backup_candidate);
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
@@ -5957,12 +5956,12 @@ impl FailoverRunner {
                                     )
                                 })
                                 .flatten();
-                            let codex_stall_cooldown_sec =
-                                codex_zero_output.and_then(|f| f.stall_cooldown_sec);
-                            if codex_zero_output.is_some() {
+                            if let Some(failure) = codex_zero_output {
                                 // A stall follows the account: leave the slot when another one is free.
-                                let leave_slot = codex_stall_cooldown_sec.is_some()
-                                    && has_backup_candidate
+                                let leave_slot = matches!(
+                                    failure,
+                                    codex_ws_fallback::ZeroOutputFailure::Stall(_)
+                                ) && has_backup_candidate
                                     && !is_home_node
                                     && can_switch_next(distinct_nodes.len());
                                 let resend = codex_ws_hop && codex_http_fallback.claim(deadline);
@@ -6233,8 +6232,9 @@ impl FailoverRunner {
                                 force_non_retryable
                                     || diagnostics.anthropic_retry_veto == Some(true),
                             );
-                            if let Some(sec) = codex_stall_cooldown_sec {
-                                pending = pending.with_codex_zero_output_stall(sec);
+                            if let Some(failure) = codex_zero_output {
+                                pending = pending
+                                    .with_codex_zero_output_failure(failure, has_backup_candidate);
                             }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
