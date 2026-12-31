@@ -3271,7 +3271,7 @@ impl GatewaySlotCredRuntime {
         self.refresh_per_slot(vm_id, vm).await
     }
 
-    async fn draft_exchange_codex(
+    pub(crate) async fn draft_exchange_codex(
         &self,
         draft_scope_id: &str,
         session_id: &str,
@@ -4448,6 +4448,49 @@ pub(crate) mod tests {
         assert_eq!(repeated.code, "account_exists");
         assert_eq!(repeated.data.unwrap()["existing"]["id"], json!("vm-a"));
         assert!(read_codex_accounts(&dir, "vm-d").is_empty());
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn draft_codex_oauth_exchange_returns_tokens_without_writing_a_slot() {
+        let (dir, rt, _) = build_test_runtime(json!({})).await;
+        let link = rt
+            .codex_generate_auth_url("draft-codex", "", &json!({}))
+            .await
+            .unwrap();
+        let state = link["state"].as_str().unwrap();
+        let session = link["session_id"].as_str().unwrap();
+        let callback = format!("http://localhost:1455/auth/callback?code=draft-code&state={state}");
+        let mut tokens = batch_account(
+            "draft@example.invalid",
+            "acct-draft",
+            1_900_000_000,
+            "rt-draft",
+        )["tokens"]
+            .clone();
+        tokens["expires_in"] = json!(3600);
+        let (url, server) = spawn_mock_oauth_server(vec![(200, tokens)]).await;
+        rt.set_token_url_override(url);
+
+        let exchanged = rt
+            .draft_exchange_codex("draft-codex", session, &callback, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            exchanged["tokens_json"]["tokens"]["refresh_token"],
+            "rt-draft"
+        );
+        assert_eq!(exchanged["profile"]["email"], "draft@example.invalid");
+        assert!(read_codex_accounts(&dir, "draft-codex").is_empty());
+        assert_eq!(
+            rt.draft_exchange_codex("draft-codex", session, &callback, "")
+                .await
+                .unwrap_err()
+                .code,
+            "session_expired"
+        );
+
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

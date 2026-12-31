@@ -2304,6 +2304,7 @@ fn codex_two_slot_runner_with_routing(
         url_b,
         clock,
         routing,
+        use_siwc,
         Arc::new(QaTestAuthStore),
         Arc::new(QaTestLogSink),
     )
@@ -2314,6 +2315,7 @@ fn codex_two_slot_runner_with_stores(
     url_b: String,
     clock: Arc<dyn scheduler_core::Clock>,
     routing: Value,
+    use_siwc: bool,
     auth: Arc<dyn gateway_store::AuthStore>,
     logs: Arc<dyn gateway_store::LogSink>,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
@@ -2574,6 +2576,7 @@ async fn responses_failed_usage_is_charged_once_only_after_commit() {
             b,
             Arc::new(scheduler_core::SystemClock),
             json!({"failover":{"max_account_switches":1},"codex":{"upstream_transport":"http"}}),
+            false,
             auth.clone(),
             logs.clone(),
         );
