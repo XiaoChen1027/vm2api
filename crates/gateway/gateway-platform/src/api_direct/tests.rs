@@ -7,6 +7,37 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_api_direct_chat_preserves_wire_specific_fields() {
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "max_completion_tokens": 32000,
+        "prompt_cache_key": "cache-key-123",
+        "store": false,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let request = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(request));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "ep-chat",
+    );
+    let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+        .fill(&draft, &ctx)
+        .unwrap();
+    let value = serde_json::to_value(&out.payload).unwrap();
+
+    assert_eq!(value["max_completion_tokens"], json!(32000));
+    assert!(value.get("max_tokens").is_none());
+    assert_eq!(value["prompt_cache_key"], json!("cache-key-123"));
+    assert_eq!(value["store"], json!(false));
+}
+
+#[test]
 fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_preserves_sampling() {
     // Case A: User turn with ONLY `ToolResult` -> emits `role:"tool"` ONLY, ZERO trailing empty `role:"user"`!
     let mut req_tool_only =
@@ -302,6 +333,92 @@ fn openai_api_direct_responses_preserves_store_temperature_max_output_tokens_and
     assert_eq!(raw["stream"], json!(false));
 }
 
+fn openai_chat_cache_fields_draft() -> AttemptDraft {
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+    let raw = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "hello"}],
+        "prompt_cache_key": "caller-key",
+        "store": false,
+    }))
+    .unwrap();
+    let mut req = OpenAiChatWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+    req.after_parse();
+    AttemptDraft::from_shared(Arc::new(req))
+}
+
+#[test]
+fn openai_api_direct_chat_isolates_prompt_cache_key_after_slot_switch() {
+    let draft = openai_chat_cache_fields_draft();
+    let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions);
+
+    let mut switched_ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-switched",
+    );
+    switched_ctx.slot_switched = true;
+    let switched = builder.fill(&draft, &switched_ctx).unwrap();
+    let switched_wire = serde_json::to_value(switched.payload).unwrap();
+    assert_eq!(
+        switched_wire["prompt_cache_key"], "slot-switched:caller-key",
+        "Chat must isolate prompt_cache_key after a slot switch"
+    );
+    assert_eq!(switched_wire["store"], false);
+}
+
+#[test]
+fn openai_api_direct_chat_isolates_prompt_cache_key_after_session_purification() {
+    let draft = openai_chat_cache_fields_draft();
+    let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions);
+    let mut purified_ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-purified",
+    );
+    purified_ctx.session_purified = true;
+    let purified = builder.fill(&draft, &purified_ctx).unwrap();
+    let purified_wire = serde_json::to_value(purified.payload).unwrap();
+    assert_eq!(
+        purified_wire["prompt_cache_key"], "slot-purified:caller-key",
+        "Chat must isolate prompt_cache_key after session purification"
+    );
+}
+
+#[test]
+fn openai_responses_fields_do_not_leak_when_a_shared_builder_emits_chat() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+
+    let raw = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": [{"role": "user", "content": "hello"}],
+        "prompt_cache_key": "responses-key",
+        "store": false,
+    }))
+    .unwrap();
+    let mut req = OpenAiResponsesWireParser
+        .parse(&raw, &HeaderMap::new())
+        .unwrap();
+    req.after_parse();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-chat",
+    );
+
+    let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+        .fill(&draft, &ctx)
+        .unwrap();
+    let wire = serde_json::to_value(out.payload).unwrap();
+    assert!(
+        wire.get("store").is_none(),
+        "Responses-only store must not be sent to a Chat-only upstream"
+    );
+    assert!(
+        wire.get("prompt_cache_key").is_none(),
+        "Responses-only prompt_cache_key must not be sent to a Chat-only upstream"
+    );
+}
+
 #[test]
 fn anthropic_and_gemini_api_direct_builders_preserve_custom_system_cap_cache_and_map_models() {
     // 1) AnthropicApiDirectBuilder: custom system kept in top-level `system`, model_map applied,
@@ -568,6 +685,7 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,

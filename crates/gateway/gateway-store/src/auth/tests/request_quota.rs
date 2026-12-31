@@ -657,6 +657,54 @@ fn snapshot_delta_excludes_removed_and_only_queries_added_ids() {
 }
 
 #[tokio::test]
+async fn cached_key_reads_pick_up_policy_columns_after_migration() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='projection' WHERE id='k'",
+    )
+    .await
+    .unwrap();
+    let lookups = [("k", true), ("projection", false)];
+    for (lookup, by_id) in lookups {
+        let old = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.tier_policy.unwrap()["device_id_trust"], "trusted");
+    }
+    // An existing NULL is malformed, unlike a missing legacy column.
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN device_id_trust text DEFAULT 'untrusted',
+         ADD COLUMN key_mode text, ADD COLUMN image_billing jsonb,
+         ADD COLUMN access_mode text, ADD COLUMN platforms jsonb",
+    )
+    .await
+    .unwrap();
+    for (lookup, by_id) in lookups {
+        assert!(matches!(
+            load_api_key_pg_with_client(&db, lookup, by_id).await,
+            Err(StoreError::Database(message)) if message == "Invalid API key capability policy"
+        ));
+    }
+    db.batch_execute("UPDATE api_keys SET key_mode='standard' WHERE id='k'")
+        .await
+        .unwrap();
+    for (lookup, by_id) in lookups {
+        let current = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.tier_policy.unwrap()["device_id_trust"], "untrusted");
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
@@ -698,6 +746,400 @@ async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     assert_eq!(legacy.allowed_pool_ids[0].as_str(), "legacy");
     assert_eq!(legacy.tier_policy.unwrap()["jev_profile"], "bypass_trusted");
     drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn scoped_key_read_preserves_bindings_under_concurrent_settlement() {
+    let Some(pg) = fixture().await else { return };
+    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: format!("s201-race-{}:", uuid::Uuid::new_v4().simple()),
+            redis_url: redis_url.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
+    let scoped_raw = "sk-scoped-concurrent-settlement";
+    let image_raw = "sk-image-concurrent-settlement";
+    let scoped_hash = auth.hash_api_key(scoped_raw);
+    let image_hash = auth.hash_api_key(image_raw);
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-custom', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id, quota, quota_used, requests)
+             VALUES ('k-scoped', 'hmac:' || $1, 'scope:' || $1, 'active', 'oauth', 'all', 'standard', 'scoped', '[]'::jsonb, 'strict_pool', 'pool-custom', 100.0, 0.0, 0),
+                    ('k-image', 'hmac:' || $2, $2, 'active', 'oauth', 'all', 'image_only', NULL, NULL, 'strict_pool', 'pool-custom', 100.0, 0.0, 0)",
+            &[&scoped_hash, &image_hash],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE api_keys SET allowed_models = '[\"gpt-image-2.6-flare\"]', image_billing = '{\"mode\":\"actual\"}'::jsonb WHERE id = 'k-image'",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.batch_execute(
+            "INSERT INTO api_key_pool_bindings VALUES ('k-scoped', 'pool-custom', 1), ('k-image', 'pool-custom', 1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for key_id in ["k-scoped", "k-image"] {
+        let pool = pg.pool.clone();
+        let stop = Arc::clone(&stop);
+        writers.push(tokio::spawn(async move {
+            let db = pool.get().await.unwrap();
+            let stmt = db
+                .prepare_cached(
+                    "UPDATE api_keys SET quota_used = quota_used + 0.001, requests = requests + 1 WHERE id = $1",
+                )
+                .await
+                .unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                db.execute(&stmt, &[&key_id]).await.unwrap();
+            }
+        }));
+    }
+
+    let cache_key = format!("{APIKEY_AUTH_PREFIX}{scoped_hash}");
+    for iter in 0..250usize {
+        cache.delete_l1(&cache_key);
+        if redis_url.is_some() {
+            let _ = cache
+                .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
+                .await;
+        }
+        let rec = auth
+            .authenticate_api_key(scoped_raw)
+            .await
+            .unwrap_or_else(|e| panic!("iter {iter}: scoped auth failed: {e}"))
+            .expect("scoped key must exist");
+        assert_eq!(
+            rec.allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: authenticate_api_key lost allowed_pool_ids under concurrent settlement"
+        );
+        assert_eq!(
+            rec.policy_str("default_pool_id"),
+            Some("pool-custom"),
+            "iter {iter}: authenticate_api_key lost default_pool_id"
+        );
+        let policy = rec.tier_policy.as_ref().unwrap();
+        assert_eq!(
+            policy["jev_profile"], "enforce",
+            "iter {iter}: authenticate_api_key lost default jev_profile"
+        );
+        assert_eq!(
+            policy["pool_jev_profiles"]["pool-custom"], "enforce",
+            "iter {iter}: authenticate_api_key lost pool_jev_profiles"
+        );
+
+        let refreshed = crate::auth::pg::refresh_api_keys_pg(&pg.pool, &["k-scoped".into()]).await;
+        assert!(
+            refreshed.refresh_failed_ids.is_empty(),
+            "iter {iter}: refresh failed: {:?}",
+            refreshed.refresh_failed_ids
+        );
+        let r_rec = &refreshed.refreshed[0];
+        assert_eq!(
+            r_rec
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: refresh_api_keys_pg lost allowed_pool_ids under concurrent settlement"
+        );
+
+        let img_rec = load_api_key_pg(&pg.pool, "k-image", true)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("iter {iter}: image_only read failed under concurrent settlement: {e}")
+            })
+            .expect("image key must exist");
+        assert_eq!(
+            img_rec
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"],
+            "iter {iter}: image_only read lost allowed_pool_ids"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.await.unwrap();
+    }
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn legacy_key_scope_migration_read_never_widens_across_snapshots() {
+    let Some(pg) = fixture().await else { return };
+    let hash = "legacy-widen-hash";
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-a', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id)
+             VALUES ('k-widen', 'hmac:' || $1, $1, 'active', 'oauth', 'all', 'standard', NULL, NULL, 'legacy_scope', NULL)",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+        db.batch_execute("INSERT INTO api_key_pool_bindings VALUES ('k-widen', 'pool-a', 0);")
+            .await
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_pool = pg.pool.clone();
+    let writer_stop = Arc::clone(&stop);
+    let writer = tokio::spawn(async move {
+        let mut db = writer_pool.get().await.unwrap();
+        let mut to_scoped = true;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let tx = db.transaction().await.unwrap();
+            if to_scoped {
+                tx.execute(
+                    "UPDATE api_keys SET access_mode='scoped', platforms='[\"anthropic\"]'::jsonb, pool_binding_mode='strict_pool', key_hash='scope:' || $1 WHERE id='k-widen'",
+                    &[&hash],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "DELETE FROM api_key_pool_bindings WHERE api_key_id='k-widen'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            } else {
+                tx.execute(
+                    "UPDATE api_keys SET access_mode=NULL, platforms=NULL, pool_binding_mode='legacy_scope', key_hash=$1 WHERE id='k-widen'",
+                    &[&hash],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO api_key_pool_bindings VALUES ('k-widen', 'pool-a', 0)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            to_scoped = !to_scoped;
+        }
+    });
+
+    let db = pg.pool.get().await.unwrap();
+    for iter in 0..400usize {
+        let rec = load_api_key_pg_with_client(&db, hash, false)
+            .await
+            .unwrap_or_else(|e| panic!("iter {iter}: atomic read failed: {e}"))
+            .expect("key must exist");
+        let mode = rec.policy_str("access_mode");
+        let pools: Vec<&str> = rec.allowed_pool_ids.iter().map(|p| p.as_str()).collect();
+        match mode {
+            None => assert_eq!(
+                pools,
+                ["pool-a"],
+                "iter {iter}: PRIVILEGE WIDENING! legacy key read saw empty allowed_pool_ids from post-migration snapshot"
+            ),
+            Some("scoped") => assert!(
+                pools.is_empty(),
+                "iter {iter}: torn snapshot! scoped key read saw pre-migration binding {pools:?}"
+            ),
+            other => panic!("iter {iter}: unexpected access_mode {other:?}"),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.await.unwrap();
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn upgrade_rejects_stale_v3_corrupted_scoped_cache_in_redis_and_l1() {
+    let Some(pg) = fixture().await else { return };
+    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: format!("s201-v3-{}:", uuid::Uuid::new_v4().simple()),
+            redis_url: redis_url.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
+    let raw = "sk-scoped-v3-stale-upgrade";
+    let hash = auth.hash_api_key(raw);
+    {
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+             ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+             ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text,
+             ADD COLUMN device_id_trust text DEFAULT 'trusted',
+             ADD COLUMN key_mode text DEFAULT 'standard',
+             ADD COLUMN image_billing jsonb,
+             ADD COLUMN access_mode text,
+             ADD COLUMN platforms jsonb;
+             CREATE TABLE api_key_pool_bindings(api_key_id text, pool_id text, is_default integer);
+             CREATE TABLE scheduler_pools(id text PRIMARY KEY, jev_profile text);
+             INSERT INTO scheduler_pools VALUES ('pool-custom', 'enforce');",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO api_keys (id, key, key_hash, status, category, group_type, key_mode, access_mode, platforms, pool_binding_mode, default_pool_id)
+             VALUES ('k-v3-stale', 'hmac:' || $1, 'scope:' || $1, 'active', 'oauth', 'all', 'standard', 'scoped', '[]'::jsonb, 'strict_pool', 'pool-custom')",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+        db.batch_execute(
+            "INSERT INTO api_key_pool_bindings VALUES ('k-v3-stale', 'pool-custom', 1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    // Seed a pre-upgrade v3 corrupted record (empty allowed_pool_ids, null default_pool_id)
+    // into L1 + Redis L2 without manual flush.
+    let mut corrupted = load_api_key_pg(&pg.pool, "k-v3-stale", true)
+        .await
+        .unwrap()
+        .unwrap();
+    corrupted.allowed_pool_ids.clear();
+    if let Some(obj) = corrupted
+        .tier_policy
+        .as_mut()
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.insert("default_pool_id".into(), serde_json::Value::Null);
+        obj.insert("jev_profile".into(), serde_json::Value::Null);
+        obj.insert("pool_jev_profiles".into(), serde_json::json!({}));
+    }
+    let stale_v3 = serde_json::json!({"v": 3, "data": corrupted});
+    let cache_key = format!("{APIKEY_AUTH_PREFIX}{hash}");
+    cache
+        .set(
+            &cache_key,
+            &stale_v3,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+        )
+        .await;
+
+    // 1. Stale v3 in L1 must be rejected and self-healed from PG into v4.
+    let healed_from_l1 = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+    assert_eq!(
+        healed_from_l1
+            .allowed_pool_ids
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["pool-custom"]
+    );
+    assert_eq!(
+        healed_from_l1.policy_str("default_pool_id"),
+        Some("pool-custom")
+    );
+    let l1_after =
+        serde_json::from_str::<serde_json::Value>(&cache.get_l1_raw(&cache_key).unwrap()).unwrap();
+    assert_eq!(l1_after["v"], 4);
+
+    // 2. Stale v3 in Redis L2 only (L1 empty) must also be rejected, invalidated, and rewritten as v4.
+    if redis_url.is_some() {
+        cache
+            .set(
+                &cache_key,
+                &stale_v3,
+                Duration::from_secs(60),
+                Duration::from_secs(300),
+                &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+            )
+            .await;
+        cache.delete_l1(&cache_key);
+        let healed_from_l2 = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+        assert_eq!(
+            healed_from_l2
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"]
+        );
+        assert_eq!(
+            healed_from_l2.policy_str("default_pool_id"),
+            Some("pool-custom")
+        );
+        assert_eq!(
+            healed_from_l2.tier_policy.as_ref().unwrap()["jev_profile"],
+            "enforce"
+        );
+        cache.delete_l1(&cache_key);
+        let l2_hits_before = cache.l2_hit_count();
+        let l2_hit = auth.authenticate_api_key(raw).await.unwrap().unwrap();
+        assert_eq!(cache.l2_hit_count(), l2_hits_before + 1);
+        assert_eq!(
+            l2_hit
+                .allowed_pool_ids
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            ["pool-custom"]
+        );
+    }
+
     pg.cleanup().await;
 }
 
@@ -2496,6 +2938,70 @@ async fn reservation_and_settlement_do_not_wait_for_each_other() {
 }
 
 #[tokio::test]
+async fn reservation_locks_the_key_before_the_hold_foreign_key_check() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut gate = pg.pool.get().await.unwrap();
+    let mut peer = pg.pool.get().await.unwrap();
+    // A completed INSERT would already hold KEY SHARE through the foreign key,
+    // masking a missing lock in the gateway's preceding SELECT.
+    gate.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN key_mode text DEFAULT 'standard';
+         UPDATE api_keys SET quota_requests=2 WHERE id='k';
+         CREATE FUNCTION pause_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM 1 FROM api_keys WHERE id='other' FOR UPDATE;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_hold BEFORE INSERT ON request_quota_holds
+           FOR EACH ROW EXECUTE FUNCTION pause_hold()",
+    )
+    .await
+    .unwrap();
+    let tx = gate.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='other' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "before-fk", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the insert gate"),
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached the insert gate");
+    let edits = [
+        "UPDATE api_keys SET quota_requests=1 WHERE id='k'",
+        "DELETE FROM api_keys WHERE id='k'",
+    ];
+    for sql in edits {
+        let edit = peer.transaction().await.unwrap();
+        edit.batch_execute("SET LOCAL lock_timeout='100ms'")
+            .await
+            .unwrap();
+        let err = edit.execute(sql, &[]).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "55P03");
+        edit.rollback().await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let held = pending.await.unwrap().unwrap();
+    drop(held);
+    released(&pg).await;
+    for sql in edits {
+        assert_eq!(peer.execute(sql, &[]).await.unwrap(), 1);
+    }
+    drop((gate, peer));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn limit_cut_waits_for_an_open_reservation() {
     let Some(pg) = fixture().await else { return };
     let mut a = pg.pool.get().await.unwrap();
@@ -3006,6 +3512,59 @@ async fn repeated_database_error_on_one_key_does_not_stop_the_others() {
     assert_eq!(outcome(&held[2].1), SettlementOutcome::Applied);
     assert!(auth.settlements.isolated.lock().is_empty());
     drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn journal_rechecks_partial_replays_without_granting_unmatched_holds() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,hold_xid) VALUES
+         ('req:first','k','first',pg_current_xact_id()),
+         ('req:next','k','next',pg_current_xact_id()),
+         ('req:foreign','other','foreign',pg_current_xact_id())",
+    )
+    .await
+    .unwrap();
+    let mut checkout = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
+        .await
+        .unwrap();
+    let mut first = operation("req:first");
+    let initial = crate::auth::pg::journal_billing_ops_pg(&[first.clone()], &mut checkout)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial.contains("req:first"));
+    first.1.tokens_in = 99;
+    let mixed = [
+        first,
+        operation("req:next"),
+        operation("req:next"),
+        operation("req:foreign"),
+        operation("req:missing"),
+    ];
+    for _ in 0..2 {
+        let recorded = crate::auth::pg::journal_billing_ops_pg(&mixed, &mut checkout)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.contains("req:first") && recorded.contains("req:next"));
+    }
+    let rows = db
+        .query(
+            "SELECT terminal_delta FROM request_quota_holds WHERE terminal_delta IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let delta: AccumulatedBillingDelta = serde_json::from_str(row.get(0)).unwrap();
+        assert_eq!(delta.tokens_in, 21);
+        assert_eq!(delta.key_id, "k");
+    }
+    drop((checkout, db));
     pg.cleanup().await;
 }
 

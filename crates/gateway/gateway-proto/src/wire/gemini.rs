@@ -29,14 +29,14 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_gemini_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
-    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
-    FlatToolDef, FlatUsage, FlatVideoMetadata, MediaSource, NormalizedFlatRequest,
+    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatMediaOptions, FlatRole, FlatStopReason,
+    FlatStreamEvent, FlatToolDef, FlatUsage, FlatVideoMetadata, MediaSource, NormalizedFlatRequest,
     OfficialHarnessKind, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
     VendorProto, VendorSignature, WireProtocol, media_kind_from_mime,
 };
@@ -1990,6 +1990,22 @@ fn parse_gemini_contents(
                 ))
             })?;
 
+            validate_gemini_media_part(pobj)?;
+
+            if let Some(media) = parse_gemini_inline_document_resource(pobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: base_role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+                continue;
+            }
+
             if let Some(fc_val) = pobj
                 .get("functionCall")
                 .or_else(|| pobj.get("function_call"))
@@ -2056,7 +2072,10 @@ fn parse_gemini_contents(
                 if let Some(fr_parts) = fr.get("parts").and_then(Value::as_array) {
                     for fp in fr_parts {
                         if let Some(fp_obj) = fp.as_object() {
-                            if let Some(media) = parse_gemini_media_part(fp_obj) {
+                            validate_gemini_media_part(fp_obj)?;
+                            if let Some(media) = parse_gemini_inline_document_resource(fp_obj)? {
+                                attachments.push(media);
+                            } else if let Some(media) = parse_gemini_media_part(fp_obj) {
                                 attachments.push(media);
                             }
                         }
@@ -2178,6 +2197,49 @@ fn parse_gemini_contents(
     Ok(())
 }
 
+fn validate_gemini_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    let Some(file_data_value) = pobj.get("fileData").or_else(|| pobj.get("file_data")) else {
+        return Ok(());
+    };
+    if let Some(raw) = file_data_value.as_str().map(str::trim) {
+        let looks_like_pdf = raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase()
+            .ends_with(".pdf");
+        if looks_like_pdf && gateway_ir::is_local_file_reference(raw) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    let Some(file_data) = file_data_value.as_object() else {
+        return Ok(());
+    };
+    let mime = file_data
+        .get("mimeType")
+        .or_else(|| file_data.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let uri = file_data
+        .get("fileUri")
+        .or_else(|| file_data.get("file_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf"))
+        && uri.is_some_and(gateway_ir::is_local_file_reference)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
     if let Some(id_val) = pobj
         .get("inlineData")
@@ -2206,6 +2268,7 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             citations: None,
             video_metadata: parse_part_video_metadata(pobj),
             media_resolution: parse_part_media_resolution(pobj),
+            media_options: parse_part_media_options(pobj),
         });
     }
     if let Some(fd_val) = pobj
@@ -2239,6 +2302,7 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 citations: None,
                 video_metadata: parse_part_video_metadata(pobj),
                 media_resolution: parse_part_media_resolution(pobj),
+                media_options: parse_part_media_options(pobj),
             });
         }
     }
@@ -2268,8 +2332,52 @@ pub(crate) fn parse_part_video_metadata(pobj: &Map<String, Value>) -> Option<Fla
             Value::Number(n) => Some(n.clone()),
             _ => None,
         }),
+        content_layers: vm
+            .get("contentLayers")
+            .or_else(|| vm.get("content_layers"))
+            .and_then(Value::as_array)
+            .map(|layers| {
+                layers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|layer| CompactString::from(layer.trim()))
+                    .filter(|layer| !layer.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|layers| !layers.is_empty()),
     };
     (!meta.is_empty()).then_some(meta)
+}
+
+/// Explicit agy 1.6.1 media options. Values are retained exactly as supplied by the client.
+pub(crate) fn parse_part_media_options(pobj: &Map<String, Value>) -> Option<FlatMediaOptions> {
+    let value = |camel: &str, snake: &str| {
+        pobj.get(camel)
+            .or_else(|| pobj.get(snake))
+            .filter(|value| !value.is_null())
+            .cloned()
+    };
+    let options = FlatMediaOptions {
+        document_metadata: value("documentMetadata", "document_metadata"),
+        spreadsheet_metadata: value("spreadsheetMetadata", "spreadsheet_metadata"),
+        audio_metadata: value("audioMetadata", "audio_metadata"),
+        media_processing: value("mediaProcessing", "media_processing"),
+    };
+    (!options.is_empty()).then_some(options)
+}
+
+/// Applies explicit Gemini part metadata to a canonical media item without synthesizing fields.
+/// Callers invoke this only after they have identified an actual media block.
+pub(crate) fn apply_part_media_options(media: &mut FlatMedia, pobj: &Map<String, Value>) {
+    if let Some(metadata) = parse_part_video_metadata(pobj) {
+        media.video_metadata = Some(metadata);
+    }
+    if let Some(resolution) = parse_part_media_resolution(pobj) {
+        media.media_resolution = Some(resolution);
+    }
+    if let Some(options) = parse_part_media_options(pobj) {
+        media.media_options = Some(options);
+    }
 }
 
 /// Part-level Gemini `mediaResolution` / `media_resolution` (string enum or `{level}` object).
