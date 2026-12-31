@@ -279,6 +279,9 @@ pub(super) struct PendingAttemptFailure {
     pub(super) error_class: ErrorClass,
     pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
+    /// Explicit client `Retry-After` seconds for terminal responses (e.g. remaining Gemini
+    /// session turn quarantine TTL) without altering scheduler account cooldown duration.
+    pub(super) client_retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
     pub(super) retry_same_account: bool,
@@ -399,6 +402,7 @@ impl PendingAttemptFailure {
                 )
             }),
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope,
             retry_same_account: retry_same_account && !single_model_capacity,
@@ -493,6 +497,7 @@ impl PendingAttemptFailure {
             // consumes the same normalized signature as the HTTP path.
             scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope: None,
             retry_same_account: class.retry_same_account,
@@ -1261,7 +1266,19 @@ fn merge_observed_sse_event_json(
         .or_else(|| val.get("message").and_then(|m| m.get("usage")))
         .or_else(|| val.get("response").and_then(|r| r.get("usage")));
     if let Some(u) = usage_obj {
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+        let details = u
+            .get("input_tokens_details")
+            .or_else(|| u.get("prompt_tokens_details"));
+        if details.is_some() && u.get("cache_creation_input_tokens").is_none() {
+            let priced = crate::pricing::UnifiedPricingInput::from_wire_usage_json(u);
+            observed_usage.merge_from(&FlatUsage {
+                input_tokens: Some(priced.input_tokens),
+                cache_read_input_tokens: Some(priced.cache_read_tokens),
+                cache_creation_input_tokens: Some(priced.cache_creation_tokens),
+                openai_write: priced.openai_write,
+                ..Default::default()
+            });
+        } else if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
             merge_u64(&mut observed_usage.input_tokens, v);
         }
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
@@ -1796,6 +1813,12 @@ pub(super) fn render_pending_terminal_response(
         if inbound_proto == WireProtocol::Gemini {
             rendered = enrich_gemini_diagnostic_error_response(rendered, pending);
         }
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
         return rendered;
     }
     // Account-side failures (429 / quota / auth / ban) use the generic pool wording from
@@ -1807,23 +1830,37 @@ pub(super) fn render_pending_terminal_response(
         || matches!(
             pending.canonical.code.as_str(),
             "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
-        );
+        )
+        || (pending.scheduler_signature.as_deref() == Some("gemini_submission_uncertain")
+            && !pending.canonical.retryable);
     if matches!(client, std::borrow::Cow::Borrowed(_))
         && !keeps_gateway_wording
         && is_capacity_exhaustion_failure(pending)
     {
-        return desensitized_capacity_exhausted_response(
+        let mut rendered = desensitized_capacity_exhausted_response(
             inbound_proto,
             pending.retry_after_sec,
             panel_diagnostics,
             &pending.canonical,
         );
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+        return rendered;
     }
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
-    // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
-    if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+    // Explicit terminal Retry-After (e.g. retained Gemini session lock quarantine TTL) takes
+    // precedence over generic pool-busy defaults.
+    if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+    } else if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
         && !rendered.headers.contains_key(http::header::RETRY_AFTER)
     {
         let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
@@ -1936,6 +1973,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
             CompactString::const_new(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
         }),
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers,
         cooldown_scope,
         retry_same_account: !single_model_capacity
@@ -2159,14 +2197,19 @@ pub(super) fn render_wire_error_response(
     proto: WireProtocol,
     err: &WireError,
 ) -> RenderedClientResponse {
+    let code = if err.to_string().contains("unsupported_media_type") {
+        "unsupported_media_type"
+    } else {
+        "invalid_request"
+    };
     let canonical = CanonicalStreamError {
-        code: CompactString::const_new("invalid_request"),
+        code: CompactString::const_new(code),
         message: err.to_string(),
         status: 400,
         retryable: false,
         is_context_length_exceeded: is_context_length_exceeded_message(&err.to_string()),
     };
-    write_error_as(proto, &canonical)
+    with_no_retry_header(write_error_as(proto, &canonical))
 }
 
 pub(super) fn flatten_headers_lowercase(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -2473,19 +2516,38 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+const GEMINI_USAGE_ERROR_DETAIL_KEYS: &[&str] = &[
+    "gemini_lineage_telemetry",
+    "gemini_lock_reason",
+    "gemini_session_lock_quarantined",
+    "gemini_cancel_confirmed",
+    "gemini_cancel_timed_out",
+    "gemini_session_lock_retained",
+    "gemini_submission_uncertain",
+    "gemini_retry_after_sec",
+];
+
 pub(super) fn merge_gemini_lineage_telemetry_for_error(
     attempt_details: &serde_json::Map<String, Value>,
     existing_json: Option<String>,
 ) -> Option<String> {
-    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+    let mut extras = Vec::new();
+    for &key in GEMINI_USAGE_ERROR_DETAIL_KEYS {
+        if let Some(val) = attempt_details.get(key) {
+            extras.push((key, val));
+        }
+    }
+    if extras.is_empty() {
         return existing_json;
-    };
+    }
     let mut map = existing_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    for (key, val) in extras {
+        map.insert(key.to_owned(), val.clone());
+    }
     serde_json::to_string(&Value::Object(map)).ok()
 }
 
@@ -2602,6 +2664,7 @@ mod diagnostic_enrichment_tests {
             error_class: ErrorClass::AuthError,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: false,
@@ -2735,6 +2798,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,
@@ -2861,6 +2925,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,

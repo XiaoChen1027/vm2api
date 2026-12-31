@@ -295,7 +295,7 @@ impl FailoverRunner {
         &self,
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
-        gemini_session_turn_busy: &mut bool,
+        gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -327,7 +327,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
-        *gemini_session_turn_busy = false;
+        *gemini_turn_meta = crate::craggemini_client::GeminiTurnDispatchMeta::default();
         codex_http_fallback.begin_attempt();
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
@@ -542,7 +542,7 @@ impl FailoverRunner {
                         .and_then(|env| env.get("cache_ttl"))
                         .and_then(Value::as_str)
                         .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
-                        .unwrap_or(effective_requested_ttl)
+                        .unwrap_or(ProtoCacheTtl::FiveMin)
                 };
                 let upstream_model = outbound.payload.model.clone();
                 let outbound_session_id = extract_session_id_from_metadata(
@@ -1230,7 +1230,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_sessions,
                         defer_maintenance,
-                        Some(gemini_session_turn_busy),
+                        Some(gemini_turn_meta),
                     )
                     .await;
                 *hop_request_id = outbound
@@ -1277,7 +1277,7 @@ impl FailoverRunner {
                             turn_binding,
                             turn_sessions,
                             defer_maintenance,
-                            Some(gemini_session_turn_busy),
+                            Some(gemini_turn_meta),
                         )
                         .await;
                     *hop_request_id = outbound
@@ -1445,10 +1445,6 @@ impl FailoverRunner {
                                     e.to_string(),
                                 ))
                             })?;
-                        let sent_cache_ttl = effective_api_direct_cache_ttl(
-                            &outbound.payload,
-                            effective_requested_ttl,
-                        );
                         let upstream_model = outbound.payload.model.clone();
                         let outbound_session_id =
                             extract_session_id_from_anthropic_body(inbound_val)
@@ -1489,6 +1485,13 @@ impl FailoverRunner {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?)
                         };
+                        let outbound_json =
+                            serde_json::from_slice::<Value>(&body_bytes).map_err(|e| {
+                                GatewayError::Upstream(format!(
+                                    "parse outbound payload for billing: {e}"
+                                ))
+                            })?;
+                        let sent_cache_ttl = effective_api_direct_cache_ttl(&outbound_json);
                         let endpoint_path = outbound.endpoint_path.as_str();
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),

@@ -652,6 +652,10 @@ pub fn prepare(
         d.document_hash = Some(sha256_js(&raw_document));
         return Prepared::Done(Box::new(d));
     }
+    // Deferred distill evidence still requires a mandatory source-aware check.
+    if req.jev_only_exempt && !deferred_tool_review {
+        return Prepared::Done(Box::new(Decision::jev_only_exemption()));
+    }
     // S9 inputs.
     let model_doc = match &ectx.document_override {
         Some(doc) => doc.clone(),
@@ -1040,6 +1044,11 @@ pub fn after_judge(
     if by == "jev" || by == "jev_fallback" {
         d.strike = Some(step.strike.clone());
         d.jev_margin = jev_margin;
+    }
+    if by == "jev" && verdict.judge_provider == Some(vm2_review::jev::config::SAFE_JEV_PROVIDER) {
+        d.safe_jev_pass = Some(crate::decision::SafeJevPassContext {
+            judge_request_id: verdict.judge_request_id.clone(),
+        });
     }
     d.raw_verdict = Some(verdict);
     d
