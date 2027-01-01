@@ -1,21 +1,3 @@
-//! Local backup / restore of the PostgreSQL database, slot records and config files.
-//!
-//! Ports `src/lib/admin/backup-service.mjs` (schedule, create, list/delete, restore with the
-//! automatic `pre_restore` safety net, orphan re-registration) and `backup-core.mjs`
-//! (`resolvePgTool`, `runPgBackupJob`, `dumpPgLogicalNdjsonGz`, `restorePgSnapshotJob`).
-//!
-//! The archive format is Node's, byte-for-byte compatible both ways:
-//! `kin-backup-<stamp>.tar.gz` holding `manifest.json` (`version: 2`), `db/kin.pgdump`
-//! (`pg_dump --format=custom`) or `db/kin.pg.ndjson.gz` (logical NDJSON fallback), `vms/*.json`
-//! and `config/*.json`; db-only `.pgdump` / `.pg.ndjson.gz` when `tar` is missing.
-//!
-//! Rust-only, both deliberate (DIFFERENCES.md P5-B*):
-//! * every child (`pg_dump`, `pg_restore`, `tar`) runs `nice -n 19` + `ionice -c3` when those
-//!   exist, and the archive is read back for hashing / download at a bounded rate; Node ran them
-//!   unthrottled in a worker thread (the user's rule: never compete with live traffic);
-//! * restore raises the process-wide `restoring` flag the data plane answers 429
-//!   `restore_in_progress` on (`server.mjs:2789`) — the flag is shared with vm2d's gate.
-
 use crate::jscompat_local::iso_from_ms;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -25,10 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use vm2_store::Store;
+use vm2_store::repos::scheduler_pools::valid_stored_service_tier_policy;
 
 pub const SCHEDULE_KEY: &str = "backup_schedule";
 
-/// `DEFAULT_SCHEDULE`.
 pub fn default_schedule() -> Map<String, Value> {
     let Value::Object(m) = json!({ "enabled": true, "interval_hours": 24, "retention": 7 }) else {
         unreachable!()
@@ -36,7 +18,6 @@ pub fn default_schedule() -> Map<String, Value> {
     m
 }
 
-/// A failure with Node's `code` (the route maps it to a status).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupError {
     pub code: Option<String>,
@@ -50,7 +31,6 @@ impl BackupError {
             message: message.into(),
         }
     }
-    /// A plain `Error` (no code).
     pub fn plain(message: impl Into<String>) -> Self {
         Self {
             code: None,
@@ -85,21 +65,14 @@ impl From<tokio_postgres::Error> for BackupError {
 
 type Result<T> = std::result::Result<T, BackupError>;
 
-/// How the external tools run. Tests point them at a container (`docker exec`).
 #[derive(Clone, Debug)]
 pub struct BackupTools {
-    /// `KIN_PG_DUMP_BIN` / `KIN_PG_RESTORE_BIN`.
     pub pg_dump_bin: Option<String>,
     pub pg_restore_bin: Option<String>,
-    /// `VM2API_PG_CONTAINER` (default `vm2api-postgres`; `Some("")` disables the docker runner).
     pub pg_container: Option<String>,
-    /// `KIN_BACKUP_TMPDIR`.
     pub tmp_override: Option<PathBuf>,
-    /// Throttle children with `nice -n 19` / `ionice -c3` (Rust-only, P5-B1).
     pub throttle: bool,
-    /// Read rate for hashing / download, bytes per second (Rust-only, P5-B1; 0 = unlimited).
     pub read_bytes_per_sec: u64,
-    /// `KIN_BACKUP_DISABLED=1`, `KIN_BACKUP_INTERVAL_HOURS`, `KIN_BACKUP_RETENTION`.
     pub env_disabled: bool,
     pub env_interval_hours: Option<String>,
     pub env_retention: Option<String>,
@@ -122,7 +95,6 @@ impl Default for BackupTools {
 }
 
 impl BackupTools {
-    /// From the process env (Node reads the same names).
     pub fn from_env(env: &crate::config::Env) -> Self {
         let get = |k: &str| {
             env.get(k)
@@ -142,7 +114,6 @@ impl BackupTools {
     }
 }
 
-/// A resolved `pg_dump` / `pg_restore` runner (`resolvePgTool`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PgRunner {
     Binary {
@@ -156,7 +127,6 @@ pub enum PgRunner {
     },
 }
 
-/// `parsePgMajorVersion(output)`.
 pub fn parse_pg_major_version(text: &str) -> Option<u32> {
     let re1 = regex::Regex::new(r"(?i)\(PostgreSQL\)\s+(\d+)").ok()?;
     if let Some(c) = re1.captures(text) {
@@ -166,7 +136,6 @@ pub fn parse_pg_major_version(text: &str) -> Option<u32> {
     re2.captures(text).and_then(|c| c[1].parse().ok())
 }
 
-/// `isPgVersionMismatchStderr(stderr)`.
 pub fn is_pg_version_mismatch(stderr: &str) -> bool {
     stderr
         .to_ascii_lowercase()
@@ -180,8 +149,6 @@ fn version_satisfies(client: Option<u32>, server: Option<u32>) -> bool {
     }
 }
 
-/// `buildPgToolInvocation(dsn)`: the password moves to `PGPASSWORD`, query params are re-encoded
-/// RFC 3986 style (`%20`, never `+`).
 pub fn build_pg_tool_invocation(dsn: &str) -> (String, Option<String>) {
     if dsn.is_empty() {
         return (String::new(), None);
@@ -226,7 +193,6 @@ fn is_local_pg_dsn(dsn: &str) -> bool {
         .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
 }
 
-/// `buildDockerPgUri(dsn)`: the same URI aimed at the container's own `127.0.0.1:5432`.
 pub fn build_docker_pg_uri(dsn: &str) -> (String, Option<String>) {
     let (uri, pw) = build_pg_tool_invocation(dsn);
     if uri.is_empty() {
@@ -260,7 +226,6 @@ async fn probe_version(cmd: &str, args: &[&str]) -> Option<Option<u32>> {
     Some(parse_pg_major_version(&text))
 }
 
-/// `resolvePgTool(tool, { serverMajor, connectionString })`.
 pub async fn resolve_pg_tool(
     tools: &BackupTools,
     tool: &str,
@@ -328,12 +293,10 @@ pub async fn resolve_pg_tool(
     None
 }
 
-/// `stamp(d)`: `toISOString()` with `:` and `.` replaced by `-`.
 pub fn stamp(ms: i64) -> String {
     iso_from_ms(ms).replace([':', '.'], "-")
 }
 
-/// `sha256File(file)` at a bounded read rate.
 pub async fn sha256_file(path: &Path, rate: u64) -> std::io::Result<String> {
     let mut f = tokio::fs::File::open(path).await?;
     let mut h = Sha256::new();
@@ -352,7 +315,6 @@ pub async fn sha256_file(path: &Path, rate: u64) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// Sleep so that `total` bytes took at least `total / rate` seconds since `started`.
 pub async fn pace(started: std::time::Instant, total: u64, rate: u64) {
     if rate == 0 {
         return;
@@ -370,7 +332,6 @@ fn ident_ok(s: &str) -> bool {
         && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// A child command, throttled when configured (Rust-only P5-B1).
 fn command(tools: &BackupTools, program: &str, args: &[String]) -> tokio::process::Command {
     let mut argv: Vec<String> = Vec::new();
     if tools.throttle {
@@ -398,7 +359,6 @@ fn which(bin: &str) -> bool {
     })
 }
 
-/// The tar check (`tarAvailable()`).
 pub async fn tar_available() -> bool {
     tokio::process::Command::new("tar")
         .arg("--version")
@@ -409,7 +369,6 @@ pub async fn tar_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// What one child left (`spawnSync` result).
 struct ChildOut {
     ok: bool,
     stderr: String,
@@ -422,8 +381,7 @@ async fn run_child(mut c: tokio::process::Command) -> Result<ChildOut> {
     wait_child(c).await
 }
 
-/// Spawn with the stdio already configured and collect stderr (`Command::output()` would force
-/// stdout to a pipe and lose a redirect to a file).
+/// Spawn with preconfigured stdio (`Command::output` would override file redirects with a pipe).
 async fn wait_child(mut c: tokio::process::Command) -> Result<ChildOut> {
     let child = c.spawn()?;
     let out = child.wait_with_output().await?;
@@ -437,26 +395,19 @@ fn truncate300(s: &str) -> String {
     s.chars().take(300).collect()
 }
 
-/// The backup / restore service (one per vm2d).
 pub struct BackupService {
     pub store: Store,
-    /// `cfg.paths.project` (slot records under `vms/`).
     pub project_root: Option<PathBuf>,
-    /// `path.dirname(routingConfigPath)`.
     pub config_dir: Option<PathBuf>,
     pub backup_dir: PathBuf,
     pub tmp_dir: PathBuf,
-    /// The connection string `pg_dump` / `pg_restore` use (`buildPgConnectionString(getPgConfig())`).
     pub dsn: String,
     pub tools: BackupTools,
-    /// Shared with vm2d's data-plane gate (`app.restoring`).
     pub restoring: Arc<AtomicBool>,
     running: AtomicBool,
-    /// Called after a restore (re-load every in-memory holder; Node `onRestored`).
     pub on_restored: parking_lot::RwLock<Option<Arc<dyn RestoreHook>>>,
 }
 
-/// `backupService.onRestored(fn)`.
 #[async_trait::async_trait]
 pub trait RestoreHook: Send + Sync {
     async fn restored(&self) -> std::result::Result<(), String>;
@@ -473,7 +424,6 @@ fn rec_str<'a>(r: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     r.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// `{ message, code }` of a failed child step.
 fn coded(code: &str, msg: impl Into<String>) -> BackupError {
     BackupError::new(code, msg)
 }
@@ -506,9 +456,6 @@ impl BackupService {
         self.store.now_ms()
     }
 
-    // ------------------------------------------------------------------ schedule
-
-    /// `getScheduleAsync()`.
     pub async fn get_schedule(&self) -> Result<Map<String, Value>> {
         let mut cfg = default_schedule();
         if let Some(Value::Object(stored)) = self.store.settings().get(SCHEDULE_KEY).await? {
@@ -540,7 +487,6 @@ impl BackupService {
         Ok(cfg)
     }
 
-    /// `updateScheduleAsync(patch)`.
     pub async fn update_schedule(&self, patch: &Value) -> Result<Map<String, Value>> {
         let mut cur = default_schedule();
         if let Some(Value::Object(stored)) = self.store.settings().get(SCHEDULE_KEY).await? {
@@ -582,7 +528,6 @@ impl BackupService {
         self.get_schedule().await
     }
 
-    /// `nextAutoAtAsync()`.
     pub async fn next_auto_at(&self) -> Result<Value> {
         let cfg = self.get_schedule().await?;
         if !crate::jscompat_local::truthy(cfg.get("enabled")) {
@@ -603,7 +548,6 @@ impl BackupService {
         })
     }
 
-    /// `shouldRunScheduledAsync(now)`.
     pub async fn should_run_scheduled(&self) -> Result<bool> {
         let cfg = self.get_schedule().await?;
         if !crate::jscompat_local::truthy(cfg.get("enabled"))
@@ -622,9 +566,6 @@ impl BackupService {
         Ok(self.now_ms() as f64 - at >= hours * 3_600_000.0)
     }
 
-    // ------------------------------------------------------------------ list / delete
-
-    /// `listAsync()` with `file_exists`.
     pub async fn list(&self) -> Result<Vec<Value>> {
         Ok(self
             .store
@@ -644,7 +585,6 @@ impl BackupService {
         Ok(self.store.backup_records().get(id).await?)
     }
 
-    /// `removeAsync(id)`.
     pub async fn remove(&self, id: &str) -> Result<bool> {
         let Some(rec) = self.get(id).await? else {
             return Ok(false);
@@ -655,8 +595,6 @@ impl BackupService {
         let c = self.store.backup_records().remove(id).await?;
         Ok(c.publish(self.store.cache().as_ref()))
     }
-
-    // ------------------------------------------------------------------ create
 
     async fn mkdtemp(&self, prefix: &str) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -709,7 +647,6 @@ impl BackupService {
         s.filter(|s| ident_ok(s))
     }
 
-    /// `createBackup({ kind, note })`: one at a time (`backup_in_progress`).
     pub async fn create_backup(
         &self,
         kind: &str,
@@ -745,7 +682,7 @@ impl BackupService {
             .run_pg_backup_job(&id, &created_at, created_ms, kind, note.clone(), retention)
             .await;
         if let Err(e) = &res {
-            // The job records its own failure; this covers the cases it never got that far.
+            // The job records its own failure; this covers failures before the job row exists.
             if matches!(self.get(&id).await, Ok(None)) {
                 let _ = self
                     .insert_rec(failed_rec(
@@ -766,7 +703,6 @@ impl BackupService {
         Ok(c.publish(self.store.cache().as_ref()))
     }
 
-    /// `runPgBackupJob(ctx, job)`.
     async fn run_pg_backup_job(
         &self,
         id: &str,
@@ -961,6 +897,37 @@ impl BackupService {
         }
     }
 
+    async fn check_pool_archive(&self, runner: &PgRunner, db_file: &Path) -> Result<()> {
+        let mut cmd = match runner {
+            PgRunner::Docker { container, .. } => command(
+                &self.tools,
+                "docker",
+                &[
+                    "exec".into(),
+                    "-i".into(),
+                    container.clone(),
+                    "pg_restore".into(),
+                ],
+            ),
+            PgRunner::Binary { bin, .. } => command(&self.tools, bin, &[]),
+        };
+        cmd.args(["--data-only", "--table=scheduler_pools", "--file=-"]);
+        if let Some(schema) = self.current_schema().await {
+            cmd.arg(format!("--schema={schema}"));
+        }
+        let mut child = cmd
+            .stdin(Stdio::from(std::fs::File::open(db_file)?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().ok_or_else(incompatible_pool_policy)?;
+        check_pool_copy(tokio::io::BufReader::new(out)).await?;
+        if !child.wait().await?.success() {
+            return Err(coded("backup_incompatible", "无法检查备份中的分组池"));
+        }
+        Ok(())
+    }
+
     async fn exec_pg_restore(
         &self,
         runner: &PgRunner,
@@ -1002,7 +969,6 @@ impl BackupService {
         }
     }
 
-    /// `stageVmsAndConfig(ctx, tmp, includes, sha256s)`.
     async fn stage_vms_and_config(
         &self,
         tmp: &Path,
@@ -1068,7 +1034,6 @@ impl BackupService {
         }
     }
 
-    /// `applyRetentionAsync(repo, retention)`.
     async fn apply_retention(&self, retention: f64) {
         let repo = self.store.backup_records();
         let keep = if retention.is_finite() {
@@ -1090,8 +1055,6 @@ impl BackupService {
         }
     }
 
-    // ------------------------------------------------------------------ restore
-
     async fn pg_restore_available(&self) -> bool {
         let major = self.server_major().await;
         resolve_pg_tool(&self.tools, "pg_restore", major, &self.dsn)
@@ -1099,7 +1062,6 @@ impl BackupService {
             .is_some()
     }
 
-    /// `_prepareRestoreArchive(rec)` → `(tmp, db_file)`.
     async fn prepare_restore_archive(
         &self,
         rec: &Map<String, Value>,
@@ -1232,7 +1194,7 @@ impl BackupService {
         ))
     }
 
-    /// `restoreBackup(id)`. Inference is held back (429 `restore_in_progress`) for the whole run.
+    /// Restores a backup while holding `restoring = true` (429 `restore_in_progress` on inference).
     pub async fn restore_backup(&self, id: &str) -> Result<Value> {
         let Some(rec) = self.get(id).await? else {
             return Err(coded("backup_not_found", "backup not found"));
@@ -1321,7 +1283,6 @@ impl BackupService {
         out
     }
 
-    /// `restorePgSnapshotJob({ dbFile })`.
     async fn restore_postgres_snapshot(&self, db_file: &Path) -> Result<()> {
         let name = db_file.to_string_lossy();
         if name.ends_with(".pgdump") {
@@ -1336,6 +1297,7 @@ impl BackupService {
                     ),
                 ));
             };
+            self.check_pool_archive(&runner, db_file).await?;
             let mut args: Vec<String> = [
                 "--clean",
                 "--if-exists",
@@ -1373,7 +1335,6 @@ impl BackupService {
         restore_pg_logical_ndjson_gz(&self.store, db_file).await
     }
 
-    /// `_registerOrphanArchivesAsync(known)`.
     async fn register_orphan_archives(&self, known: &[Map<String, Value>]) -> Result<()> {
         let repo = self.store.backup_records();
         let mut existing: std::collections::HashSet<String> = repo
@@ -1445,7 +1406,6 @@ impl BackupService {
         Ok(())
     }
 
-    /// `cleanStaging()`: unfinished `kin-backup-XXXXXX` dirs (process killed mid-run).
     pub async fn clean_staging(&self) -> Vec<PathBuf> {
         let mut bases = vec![self.tmp_dir.clone()];
         if let Some(t) = &self.tools.tmp_override {
@@ -1487,7 +1447,6 @@ impl Mode0600 for std::fs::OpenOptions {
     }
 }
 
-/// `isVmRecordFile(name)` (vm-file.mjs:37).
 pub fn is_vm_record_file(name: &str) -> bool {
     if !name.ends_with(".json") || name.starts_with('.') {
         return false;
@@ -1539,7 +1498,6 @@ fn failed_rec(
     r
 }
 
-/// `JSON.stringify(v, null, 2)`.
 pub fn json_pretty2(v: &Value) -> String {
     let buf = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b"  ");
@@ -1548,15 +1506,12 @@ pub fn json_pretty2(v: &Value) -> String {
     String::from_utf8(ser.into_inner()).unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------- logical NDJSON
-
 const TABLES_SQL: &str = "SELECT table_name::text FROM information_schema.tables
       WHERE table_schema = current_schema()
         AND table_type = 'BASE TABLE'
         AND table_name <> 'schema_migrations'
       ORDER BY table_name";
 
-/// `orderTablesByFk(client, tables)`.
 async fn order_tables_by_fk(c: &tokio_postgres::Client, tables: &[String]) -> Result<Vec<String>> {
     let rows = c
         .query(
@@ -1620,8 +1575,6 @@ async fn order_tables_by_fk(c: &tokio_postgres::Client, tables: &[String]) -> Re
     Ok(ordered)
 }
 
-/// `dumpPgLogicalNdjsonGz(pool, outFile)`: one REPEATABLE READ snapshot, one line per table header
-/// and per 1000-row chunk, rows as node-postgres returns them (vm2api type parsers).
 pub async fn dump_pg_logical_ndjson_gz(store: &Store, out_file: &Path, now_ms: i64) -> Result<()> {
     use std::io::Write as _;
     if let Some(dir) = out_file.parent() {
@@ -1705,8 +1658,6 @@ pub async fn dump_pg_logical_ndjson_gz(store: &Store, out_file: &Path, now_ms: i
     Ok(())
 }
 
-/// `coercePgRestoreValue(val, dataType)` + the text form the INSERT binds (everything is bound as
-/// text and cast by PostgreSQL to the column type, like node-postgres' untyped parameters).
 fn restore_param(v: &Value, data_type: &str) -> Option<String> {
     match v {
         Value::Null => None,
@@ -1714,7 +1665,6 @@ fn restore_param(v: &Value, data_type: &str) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Number(n) => Some(crate::jscompat_local::js_number_string(n)),
-        // node-postgres `prepareValue`: arrays become PG array literals, objects JSON.
         Value::Array(a) => Some(pg_array_literal(a)),
         Value::Object(o) => {
             if data_type == "bytea" && o.get("type").and_then(Value::as_str) == Some("Buffer") {
@@ -1735,7 +1685,6 @@ fn restore_param(v: &Value, data_type: &str) -> Option<String> {
     }
 }
 
-/// node-postgres `arrayString`.
 fn pg_array_literal(a: &[Value]) -> String {
     let mut out = String::from("{");
     for (i, v) in a.iter().enumerate() {
@@ -1762,7 +1711,54 @@ fn pg_array_literal(a: &[Value]) -> String {
     out
 }
 
-/// `insertPgRestoreRows(client, table, cols, rows, deferredJump, liveTableCols)`.
+fn incompatible_pool_policy() -> BackupError {
+    coded("backup_incompatible", "备份中的分组池推理速度策略无效")
+}
+
+// pg_restore commits its own transaction. Check the COPY stream before --clean.
+async fn check_pool_copy(reader: impl tokio::io::AsyncBufRead + Unpin) -> Result<()> {
+    let mut lines = reader.lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.starts_with("INSERT INTO ") {
+            return Err(coded("backup_incompatible", "分组池备份必须使用 COPY 格式"));
+        }
+        if !line.starts_with("COPY ") {
+            continue;
+        }
+        let columns = line
+            .strip_suffix(") FROM stdin;")
+            .and_then(|s| s.rsplit_once(" ("))
+            .ok_or_else(incompatible_pool_policy)?
+            .1;
+        let index = |name| {
+            columns
+                .split(',')
+                .position(|c| c.trim().trim_matches('"') == name)
+        };
+        let tier = index("service_tier_policy");
+        let scope = index("provider_scope");
+        loop {
+            let row = lines
+                .next_line()
+                .await?
+                .ok_or_else(incompatible_pool_policy)?;
+            if row == r"\." {
+                break;
+            }
+            if let Some(tier) = tier {
+                let field = |i| row.split('\t').nth(i).unwrap_or_default();
+                if !valid_stored_service_tier_policy(
+                    scope.map(field).unwrap_or_default(),
+                    field(tier),
+                ) {
+                    return Err(incompatible_pool_policy());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn insert_restore_rows(
     tx: &tokio_postgres::Transaction<'_>,
     table: &str,
@@ -1783,6 +1779,22 @@ async fn insert_restore_rows(
     let active: Vec<&String> = cols.iter().filter(|c| type_of(c).is_some()).collect();
     if rows.is_empty() || active.is_empty() {
         return Ok(());
+    }
+    if table == "scheduler_pools" && active.iter().any(|c| c.as_str() == "service_tier_policy") {
+        let has_scope = active.iter().any(|c| c.as_str() == "provider_scope");
+        for row in rows {
+            let scope = row
+                .get("provider_scope")
+                .and_then(Value::as_str)
+                .filter(|_| has_scope);
+            let policy = row.get("service_tier_policy").and_then(Value::as_str);
+            if !valid_stored_service_tier_policy(
+                scope.unwrap_or_default(),
+                policy.unwrap_or_default(),
+            ) {
+                return Err(incompatible_pool_policy());
+            }
+        }
     }
     let batch = (30_000 / active.len().max(1)).clamp(1, 200);
     let is_cluster = table == "cluster_nodes"
@@ -1830,15 +1842,11 @@ async fn insert_restore_rows(
     Ok(())
 }
 
-/// Parameters are bound as text and cast to the column's type (node-postgres sends untyped text
-/// the server coerces to the column; `$n::text::<type>` gives tokio-postgres the same result).
-/// The live column map stores `format_type(...)`, a valid cast target for every type.
+/// Cast text-bound restore params to the column's exact `format_type` in PG.
 fn cast_name(data_type: &str) -> &str {
     data_type
 }
 
-/// `restorePgSnapshotJob` for `.pg.ndjson.gz`: TRUNCATE every live table, stream the snapshot back
-/// in FK order, fix `cluster_nodes.jump_node_id`, re-sync sequences, one transaction.
 pub async fn restore_pg_logical_ndjson_gz(store: &Store, db_file: &Path) -> Result<()> {
     use std::collections::HashMap;
     let mut c = store.db().heavy().await?;
@@ -1874,8 +1882,6 @@ pub async fn restore_pg_logical_ndjson_gz(store: &Store, db_file: &Path) -> Resu
     {
         let (t, col, dt, ft): (String, String, String, String) =
             (r.get(0), r.get(1), r.get(2), r.get(3));
-        // `coercePgRestoreValue` keys on information_schema's `data_type` (json / jsonb / bytea);
-        // the cast uses the exact type.
         let dt = match dt.as_str() {
             "json" | "jsonb" | "bytea" => dt,
             _ => ft,
@@ -2040,7 +2046,6 @@ pub async fn restore_pg_logical_ndjson_gz(store: &Store, db_file: &Path) -> Resu
     Ok(())
 }
 
-/// Streaming gunzip over an async file (flate2 on a blocking reader thread).
 fn async_gunzip(file: tokio::fs::File) -> impl tokio::io::AsyncRead + Unpin {
     let (mut w, r) = tokio::io::duplex(1 << 20);
     let std_file = file.try_into_std();
@@ -2061,4 +2066,107 @@ fn async_gunzip(file: tokio::fs::File) -> impl tokio::io::AsyncRead + Unpin {
         let _ = rt.block_on(w.shutdown());
     });
     r
+}
+
+#[tokio::test]
+async fn service_tier_policy_checks_custom_dump_before_restore() {
+    let header =
+        "COPY public.scheduler_pools (name, service_tier_policy, provider_scope) FROM stdin;\n";
+    for (row, valid) in [
+        ("a\\tb\tforce_fast\topenai", true),
+        ("b\tfollow_client\tmixed", true),
+        ("b\tforce_standard\tgoogle", false),
+        ("b\tinvalid\topenai", false),
+    ] {
+        let copy = format!("{header}{row}\n\\.\n");
+        assert_eq!(check_pool_copy(copy.as_bytes()).await.is_ok(), valid);
+    }
+    let old = "COPY public.scheduler_pools (name) FROM stdin;\np\n\\.\n";
+    check_pool_copy(old.as_bytes()).await.unwrap();
+    assert!(check_pool_copy(header.as_bytes()).await.is_err());
+}
+
+#[tokio::test]
+async fn service_tier_policy_rejects_invalid_pool_writes_and_rolls_back_restore() {
+    let Some(url) = gateway_store::test_pg_url() else {
+        return;
+    };
+    let schema = format!(
+        "pool_tier_{}",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    );
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let pool = gateway_store::build_pg_pool(&url, 4).unwrap();
+    let db = pool.get().await.unwrap();
+    db.batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    vm2_store::migrations::apply_migrations(
+        &gateway_store::StoreConfig {
+            database_url: Some(url),
+            ..Default::default()
+        },
+        &vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let store = Store::new(
+        vm2_store::pool::Db::from_pool(pool.clone()),
+        Arc::new(vm2_store::time::SystemClock),
+        vm2_store::config::CacheConfig {
+            disabled: true,
+            ..vm2_store::config::CacheConfig::from_env()
+        },
+        vm2_store::secure::SecretBox::new(None),
+    );
+    let repo = store.scheduler_pools();
+    let mut row = json!({"id":"p", "name":"P", "provider_scope":"openai", "service_tier_policy":["force_fast"]});
+    let err = repo.insert(row.as_object().unwrap()).await.err().unwrap();
+    assert_eq!(err.code(), Some("invalid_service_tier_policy"));
+    row["service_tier_policy"] = json!("force_fast");
+    repo.insert(row.as_object().unwrap())
+        .await
+        .unwrap()
+        .publish(store.cache().as_ref());
+    let patch = json!({"service_tier_policy":"invalid"});
+    let err = repo
+        .update("p", patch.as_object().unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some("invalid_service_tier_policy"));
+    db.execute(
+        "UPDATE scheduler_pools SET service_tier_policy='invalid' WHERE id='p'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get("p").await.unwrap().unwrap().service_tier_policy,
+        "follow_client"
+    );
+    let path = std::env::temp_dir().join(format!("{schema}.pg.ndjson.gz"));
+    dump_pg_logical_ndjson_gz(&store, &path, 0).await.unwrap();
+    db.execute(
+        "UPDATE scheduler_pools SET service_tier_policy='force_standard' WHERE id='p'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let result = restore_pg_logical_ndjson_gz(&store, &path).await;
+    std::fs::remove_file(path).unwrap();
+    let current = repo.get("p").await.unwrap().unwrap();
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("backup_incompatible")
+    );
+    assert_eq!(current.service_tier_policy, "force_standard");
 }

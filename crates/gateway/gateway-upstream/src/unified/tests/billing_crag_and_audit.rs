@@ -1,5 +1,3 @@
-//! Scenario tests for `unified::tests` (billing_crag_and_audit).
-
 use super::super::*;
 use super::support::{
     CaptureLogSink, NoopAuthStore, QaAllowAllGate, QaTestAuthStore, QaTestFleetStore,
@@ -7,6 +5,209 @@ use super::support::{
 };
 use gateway_proto::convert::parse_inbound_normalized;
 use gateway_proto::wire::anthropic::record_anthropic_signature_owner;
+
+#[tokio::test]
+async fn crag_redaction_preserves_five_turn_history() {
+    if std::env::var_os("REDACTION_TEST_CHILD").is_none() {
+        let run = |secret: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["crag_redaction_preserves_five_turn_history", "--nocapture"])
+                .env("REDACTION_TEST_CHILD", "1")
+                .env("VM2API_DB_SECRET", secret)
+                .output()
+                .unwrap();
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            stdout
+                .split_once("history digest ")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let secret = uuid::Uuid::new_v4().to_string();
+        let first = run(&secret);
+        assert_eq!(first, run(&secret));
+        assert_ne!(first, run(&uuid::Uuid::new_v4().to_string()));
+        return;
+    }
+
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut results = Vec::new();
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::CcNativeShm,
+        TargetChannel::GeminiCrag,
+    ] {
+        let gemini = channel == TargetChannel::GeminiCrag;
+        for on in [false, true] {
+            let routing = gateway_store::RoutingSnapshot {
+                raw: json!({"redaction":{"enabled":on}}),
+                ..Default::default()
+            };
+            let runner = super::thinking_signature_repair::build_single_anthropic_runner(
+                "https://example.invalid",
+                None,
+                routing.raw.clone(),
+            );
+            let (enabled, engine) = build_redactor_from_routing(&routing.raw);
+            assert_eq!(enabled, on);
+            let mut messages = Vec::new();
+            let mut history = Vec::new();
+            let mut matches = 0;
+            let mut lengths = Vec::new();
+            let message = |role: &str, text: &str| {
+                if gemini {
+                    json!({"role":role,"parts":[{"text":text}]})
+                } else {
+                    json!({"role":role,"content":text})
+                }
+            };
+            for turn in 1..=5 {
+                messages.push(message(
+                    "user",
+                    &format!("Turn {turn}\n```text\nuser{turn}@fixture.invalid\n```"),
+                ));
+                let (endpoint_kind, path, body) = if gemini {
+                    let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+                    (
+                        InboundEndpointKind::Gemini {
+                            path_and_query: path.into(),
+                        },
+                        path,
+                        json!({"contents":messages}),
+                    )
+                } else {
+                    (
+                        InboundEndpointKind::AnthropicMessages,
+                        "/v1/messages",
+                        json!({"model":"claude-sonnet-4-6","max_tokens":256,
+                            "cache_control":{"type":"ephemeral","ttl":"1h"},"messages":messages}),
+                    )
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert("x-session-id", HeaderValue::from_static("history-session"));
+                let ctx = UnifiedRequestContext {
+                    request_id: format!("request-{turn}").into(),
+                    endpoint_kind,
+                    path: path.into(),
+                    method: "POST".into(),
+                    headers,
+                    raw_body: Bytes::from(body.to_string()),
+                    api_key: ApiKeyAuthRecord {
+                        id: "history-key".into(),
+                        ..Default::default()
+                    },
+                    client_ip: None,
+                    device_id: None,
+                };
+                let parsed = ParsedInbound::from_raw(
+                    ctx.endpoint_kind.clone(),
+                    ctx.raw_body.clone(),
+                    &ctx.headers,
+                )
+                .unwrap();
+                let shared = parsed.normalized(&ctx.headers).unwrap();
+                let pool = PoolId::const_new("history-pool");
+                let session = resolve_unified_scheduler_identity(
+                    &ctx,
+                    &shared.facts,
+                    &pool,
+                    None,
+                    &body,
+                    None,
+                    false,
+                );
+                assert_eq!(
+                    session.effective_pre_session_id.as_deref(),
+                    Some("history-session")
+                );
+                let mut slot = SlotContext::new(channel, "history-slot");
+                slot.redaction_enabled = enabled;
+                let prepared = runner
+                    .prepare_attempt_draft(
+                        attempt_prep::AttemptPrepInput {
+                            explicit_history_session: session.effective_pre_session_id.as_deref(),
+                            ctx: &ctx,
+                            parsed_inbound: &parsed,
+                            inbound_proto: ctx.endpoint_kind.wire_protocol(),
+                            facts: &shared.facts,
+                            routing_snap: &routing,
+                            origin_pool_id: &pool,
+                            shared_flat: &shared,
+                            ep_rec: &None,
+                            vm_rec: &None,
+                            target_channel: channel,
+                            prompt_policy: &ResolvedPromptPolicy::default(),
+                            is_official_aux: false,
+                            is_auxiliary_or_side_call: session.is_auxiliary_or_side_call,
+                            is_ephemeral_probe: session.is_ephemeral_probe,
+                            has_stable_scheduler_session: session.has_stable_session,
+                            sticky_switched: false,
+                            gemini_compact_trim_pass: 0,
+                            gemini_state_mismatch_retry_salt: None,
+                            gemini_owner_scope_str: &None,
+                            effective_pre_session_id: &session.effective_pre_session_id,
+                            direct_continuation_binding: &None,
+                            conflicting_continuation_binding: &None,
+                            continuation_call_ids: &[],
+                            trailing_tool_result_count: 0,
+                            has_trailing_tool_results: false,
+                            turn_binding_is_api_key: false,
+                            anthropic_sanitizer_cfg: &AnthropicSanitizerConfig::default(),
+                            gemini_waf_cfg: &GeminiWafConfig::default(),
+                            native_redactor: &engine,
+                        },
+                        &mut slot,
+                        &mut None,
+                    )
+                    .await
+                    .unwrap();
+                let draft = &prepared.draft;
+                let items = if gemini {
+                    GeminiNativeBuilder::default()
+                        .fill(draft, &slot)
+                        .unwrap()
+                        .payload
+                        .contents
+                } else {
+                    CcNativeBuilder::new()
+                        .fill(draft, &slot)
+                        .unwrap()
+                        .payload
+                        .messages
+                };
+                assert_eq!(items.len(), messages.len());
+                let wire = serde_json::to_string(&items).unwrap();
+                assert_eq!(
+                    wire.matches("@fixture.invalid").count(),
+                    if on { 0 } else { turn }
+                );
+                assert_eq!(
+                    wire.matches("[[KIN_REDACT_").count(),
+                    if on { turn } else { 0 }
+                );
+                if turn > 1 {
+                    matches += usize::from(
+                        history == serde_json::to_vec(&items[..items.len() - 2]).unwrap(),
+                    );
+                }
+                history = wire.into_bytes();
+                lengths.push(history.len());
+                digest.update(&history);
+                messages.push(message(if gemini { "model" } else { "assistant" }, "ack"));
+            }
+            eprintln!("{channel:?} enabled={on} bytes={lengths:?} stable={matches}/4");
+            results.push(matches);
+        }
+    }
+    assert_eq!(results, [4; 6]);
+    println!("history digest {:x}", digest.finalize());
+}
 
 pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemini() {
     let log_sink = Arc::new(CaptureLogSink::new());
@@ -81,8 +282,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         ..Default::default()
     });
 
-    // 1. Anthropic / crag-uds HTTP 200 row: upstream_type=None, via="crag-uds",
-    //    final_state="verified", outbound_session_id + reasoning_effort + device + UA populated.
     let mut crag_headers = HeaderMap::new();
     crag_headers.insert(
         http::header::USER_AGENT,
@@ -153,7 +352,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     )
     .await;
 
-    // 2. Codex / codex-uds HTTP 200 row with master key.
     let codex_ctx = UnifiedRequestContext {
         request_id: CompactString::const_new("req-codex-200"),
         api_key: gateway_store::ApiKeyAuthRecord {
@@ -211,8 +409,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     )
     .await;
 
-    // 3. Gemini / craggemini HTTP 200 row: stateless caller (session_id=None),
-    //    derived scheduler_session_id, real cs_... outbound_session_id, medium effort.
     let gemini_ctx = UnifiedRequestContext {
         request_id: CompactString::const_new("req-gemini-200"),
         api_key: gateway_store::ApiKeyAuthRecord {
@@ -421,7 +617,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     assert_eq!(log_sink.take_attempt_rows()[0].cooldown_until, None);
     log_sink.take_usage_rows();
 
-    // Pre-commit switch failure also emits a structured request_attempts row.
     let pending = PendingAttemptFailure {
         scheduler_signature: None,
         canonical: CanonicalStreamError {
@@ -508,9 +703,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     let clipped = truncate_utf8(&long_utf8, ATTEMPT_ERROR_DETAIL_MAX_BYTES);
     assert!(clipped.len() <= ATTEMPT_ERROR_DETAIL_MAX_BYTES);
     assert!(clipped.starts_with("prefix-"));
-    // 4. Raw custom Gemini env ID (production `node.node_id` shape without `gemini:` prefix,
-    //    e.g. `celly131417`) MUST be canonicalized to `gemini:<id>` and `gemini:slot:<id>` /
-    //    `gemini:email:<lower>`, and fallback to `req_model` pricing if `up_model` is unknown.
     let gem_usage = gateway_ir::FlatUsage {
         input_tokens: Some(1_000),
         output_tokens: Some(500),
@@ -588,7 +780,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
 }
 
 pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
-    // Anthropic explicit output_config.effort
     let inb_explicit = json!({
         "model": "claude-opus-4-6",
         "output_config": { "effort": "xhigh" }
@@ -606,7 +797,6 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
         Some("xhigh")
     );
 
-    // Anthropic thinking.budget_tokens -> bucket
     let inb_budget = json!({
         "model": "claude-sonnet-4-5-20250929",
         "thinking": { "type": "enabled", "budget_tokens": 16000 }
@@ -624,7 +814,6 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
         Some("high")
     );
 
-    // Anthropic thinking.type="adaptive" -> model catalog default effort
     let inb_adaptive = json!({
         "model": "claude-opus-4-7",
         "thinking": { "type": "adaptive" }
@@ -642,7 +831,6 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
         Some("xhigh")
     );
 
-    // Codex reasoning.effort
     let inb_codex = json!({
         "model": "gpt-5.4",
         "reasoning": { "effort": "xhigh" }
@@ -653,7 +841,6 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
         Some("xhigh")
     );
 
-    // Gemini thinkingConfig.thinkingLevel & thinkingBudget
     let inb_gem_level = json!({
         "generationConfig": { "thinkingConfig": { "thinkingLevel": "MEDIUM" } }
     });
@@ -683,7 +870,6 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
         Some("high")
     );
 
-    // Upstream error type extracts real JSON error.type, never via or plain prose
     assert_eq!(
         extract_upstream_error_type(
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#
@@ -741,7 +927,6 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
             ctx.slot_switched = switched;
             ctx.session_purified = purified;
             ctx.needs_signature_strip = purified;
-            // Omitted keys (`None, None`) default to `(false, false)`, plus all 4 explicit combinations.
             for (inbound_opt, switch_opt) in [
                 (None, None),
                 (Some(true), Some(false)),
@@ -799,9 +984,6 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                     .unwrap()
                 };
                 assert!(wire.contains("answer") && wire.contains("answer-b"));
-                // Foreign-owned signatures are always rejected even under PreserveAll:
-                // - on `policy-a` (normal): `owned_b` is foreign (`policy-b != policy-a`)
-                // - on `policy-b` (switched/purified): `owned_a` is foreign (`policy-a != policy-b`)
                 let (expect_a, expect_sealed, expect_b) = if switched {
                     (false, eff_switch, eff_switch)
                 } else if purified {
@@ -886,15 +1068,12 @@ pub(super) fn advisor_strip_bypasses_sanitizer_prefix_cache_after_blob_invalidat
         }
         serde_json::to_string(&CcNativeBuilder::new().fill(&draft, ctx).unwrap().payload).unwrap()
     };
-    // 1. Same-account turns: advisor pair replayed and committed to the prefix cache.
     assert!(run(&ctx).contains(enc));
     assert!(run(&ctx).contains(enc));
-    // 2. Forced 1-shot retry strip must not be undone by the cached prefix.
     ctx.needs_advisor_strip = true;
     let forced = run(&ctx);
     assert!(!forced.contains(enc) && !forced.contains("srvtoolu_cache"));
     assert!(forced.contains("answer"));
-    // 3. After the 400 marks the blob invalid, follow-up turns keep stripping it.
     ctx.needs_advisor_strip = false;
     gateway_proto::wire::anthropic::mark_advisor_encrypted_content_invalid(enc);
     let follow_up = run(&ctx);
@@ -1163,7 +1342,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             persona_preset: Some("official_full".to_owned()),
             kernel_socket: Some(uds_path.clone()),
             worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
-            // CRAG 6.0.x `kernel_installation.capabilities`.
             kernel_capabilities: vec![
                 CompactString::const_new("headless_claude_bridge_v1"),
                 CompactString::const_new("prompt_spec_v1"),
@@ -1195,11 +1373,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         ..Default::default()
     };
 
-    // 1. 400K (~1.6 MiB) request on `official_full` (`Replace`):
-    //    - 0 secondary JSON DOM deserializations in `crag_uds.rs`
-    //    - `body.system` omitted directly by `CcNativeBuilder`
-    //    - custom rule relocated to `messages[0]`, official boilerplate stripped
-    //    - top-level `envelope.prompt_spec` + rolling-compat `body.crag_prompt_spec` attached
     let chunk_32k = "A".repeat(32_768);
     let mut msgs_400k = Vec::with_capacity(51);
     for i in 0..50 {
@@ -1278,8 +1451,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(!msg0_txt.contains("Anthropic's official CLI"));
     }
 
-    // 2. `zero` mode on real CRAG slot: strips official boilerplate in `CcNativeBuilder`
-    //    first pass while keeping custom `body.system`, with 0 DOM re-parses!
     fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
     let out_zero = runner
         .execute_unified(UnifiedRequestContext {
@@ -1325,8 +1496,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(sys[0]["cache_control"].get("scope").is_none());
     }
 
-    // 3. `count_tokens` on `official_full` (`Replace`): unconditionally short-circuits locally
-    //    with ZERO CRAG UDS calls and 0 DOM re-parses!
     fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
     let uds_count_before_ct = captured_uds.lock().unwrap().len();
     let out_ct = runner
@@ -1362,11 +1531,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         "count_tokens must short-circuit locally without dialing CRAG UDS"
     );
 
-    // 3b. Even under pool-level `SystemPromptMode::Passthrough`, CRAG CC native enforces ZERO
-    //     passthrough: strips boilerplate `body.system`, relocates custom system into `messages[0]`,
-    //     sets `prompt_spec.passthrough == false`, forwards top-level UDS overrides (`cache_ttl`,
-    //     `preserve_cache_breakpoints`, `first_user_prefix`, `slot_switched`, `is_tool_continuation`),
-    //     and performs 0 DOM re-parses!
     let mut pt_key = api_key.clone();
     pt_key.allowed_pool_ids = vec![CompactString::const_new("pool-pt")];
     let out_pt = runner
@@ -1423,8 +1587,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(!msg0_text.contains("x-anthropic-billing-header"));
     }
 
-    // 4. `http_mock` (`vm.dataplane == "http_mock"`) regression guard:
-    //    emits fixed `system[0..3]` and ZERO internal `crag_*` fields!
     {
         let mut vms = fleet.vms.lock().unwrap();
         vms[0].persona_preset = Some("official_full".to_owned());
@@ -1466,8 +1628,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(mock_json.get("crag_env").is_none());
     }
 
-    // `persona_preset=official` (最简提示词) emits minimal 2-block `[billing, CLI_IDENTITY]` by default,
-    // distinct from `official_full` (4 blocks above).
     fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
     {
         let out_off = runner
@@ -1502,8 +1662,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert_eq!(wire["system"].as_array().unwrap().len(), 2);
     }
 
-    // Short wire under 512-token minimum (`zero` preset with no system blocks) must still
-    // omit implicit `cache_control`.
     fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
     let mut cache_marks = Vec::new();
     for (idx, model) in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
@@ -1561,10 +1719,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         "official short HTTP wire must omit implicit cache_control (512-token minimum): {cache_marks:?}"
     );
 
-    // 5. v2.0.209 P0 regression matrix through the production entry (`execute_unified` ->
-    //    `CcNativeCrag` / `CcNativeShm` -> UDS): rolling-compat `body.crag_*` fields follow
-    //    the slot's dataplane + kernel capabilities, and an inbound caller can never forge
-    //    them; the top-level `envelope.prompt_spec` (read by `bin/kin-kernel`) is always kept.
     let crag_body_keys = |body: &Value| -> Vec<&'static str> {
         crate::crag_uds::CRAG_ROLLING_COMPAT_BODY_KEYS
             .into_iter()
@@ -1658,8 +1812,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         );
     }
 
-    // 6. Only the UDS control field is capability-gated. Caller facts travel in the
-    // prompt while sampled environment injection stays disabled on virtual slots too.
     let cc_pwd_body = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -1875,8 +2027,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             exp_caller_cwd,
             "{label}: envelope.caller_cwd mismatch"
         );
-        // Every case here targets `CcNativeCrag` (`crag` and `wrap` alike): a cross-OS `pwd` is
-        // always rewritten in the prompt; the envelope carries it only when the kernel accepts it.
         assert_eq!(
             env.get("virtual_cwd").and_then(Value::as_str),
             exp_caller_cwd.filter(|c| c.starts_with("/home/user/work/")),
@@ -1899,7 +2049,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(!messages.contains("# Environment"));
         assert!(!messages.contains("Platform: darwin"));
         if body == &cc_pwd_body {
-            // The caller's macOS path reaches the Linux slot only as its Linux alias.
             assert!(
                 messages.contains("/home/user/work/my-repo/Cargo.toml"),
                 "{label}: {messages}"
@@ -1910,9 +2059,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         }
     }
 
-    // 7. dofastted/vm2api#4129: third-party `/v1/messages` with zero cache signals sends
-    //    `cache_ttl: "none"` only to CRAG slots advertising `request_cache_ttl_none`;
-    //    caller markers / `x-kin-cache-ttl` and older slots keep the existing TTL.
     fn count_cc(v: &Value) -> usize {
         match v {
             Value::Object(m) => {
@@ -2107,7 +2253,6 @@ pub(super) fn client_cancel_drop_guard_persists_499_only_when_armed_and_dispatch
         device_id: None,
     };
 
-    // 1. Disarmed guard must NOT emit a 499 row.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -2124,7 +2269,6 @@ pub(super) fn client_cancel_drop_guard_persists_499_only_when_armed_and_dispatch
     }
     assert!(log_sink.usage.lock().unwrap().is_empty());
 
-    // 2. Armed + dispatched guard dropped mid-flight MUST persist 499 client_cancelled.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -2400,9 +2544,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         ..Default::default()
     };
 
-    // 1. dofastted/vm2api#4560: a Windows `pwd` reaches the Linux KVM slot virtualized
-    //    (`/home/kvmdev/work/win-repo`), and the response (text, split tool-call JSON, the
-    //    slot `# Memory` directory of crag#124 and of 6.0.33 / 6.0.34) comes back as client paths.
     let mut leak_hdrs = HeaderMap::new();
     leak_hdrs.insert(
         "x-claude-code-auxiliary-type",
@@ -2454,7 +2595,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         resp_json["content"][1]["input"]["file_path"],
         r"C:\Users\bob\win-repo\src\lib.rs"
     );
-    // P1-4: reverse-mapped native Anthropic non-streaming responses must preserve native fields.
     assert_eq!(
         resp_json["content"][1]["caller"],
         json!({ "type": "direct" })
@@ -2472,8 +2612,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         json!({ "applied_edits": [{ "type": "clear_tool_uses_20250919" }] })
     );
 
-    // 1b. P1-4 / P2-3: Same Windows cross-OS request with `stream: true` must preserve native
-    //     Anthropic SSE fields, event types, AND restore chunked `input_json_delta` tool args.
     let win_stream_body = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -2546,7 +2684,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         !sse_text.contains("/home/kvmdev/"),
         "slot path leaked in SSE: {sse_text}"
     );
-    // Reassemble streamed `input_json_delta` chunks and verify valid JSON with exact Windows path.
     let mut streamed_tool_json = String::new();
     for line in sse_text.lines() {
         if let Some(data) = line.strip_prefix("data: ") {
@@ -2597,8 +2734,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         );
     }
 
-    // 2. Pure `/compact` `/v1/messages` turn sends `builtin_task_kind = "compact"`, omits
-    //    `body.system`, and strips `/compact` boilerplate over real CRAG UDS.
     let compact_msg = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-haiku-4-5",
@@ -2639,7 +2774,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         assert!(!msg0.contains("tasked with summarizing conversations"));
     }
 
-    // 3. Explicit `zero` preset on `/v1/messages` still forwards cleaned custom `body.system`
     vm.persona_preset = Some("zero".to_owned());
     fleet.vms.lock().unwrap()[0] = vm.clone();
     let zero_msg = Bytes::from(
@@ -2682,8 +2816,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         assert_eq!(sys[0]["text"], "Explicit zero custom rule.");
     }
 
-    // 4. Preserve `#4364` local short-circuit on `/v1/messages/count_tokens` in `execute_unified`
-    //    (zero CRAG UDS calls) while verifying `vm_supports_count_tokens_prompt_spec` capability gate!
     let ct_local = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -2712,7 +2844,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     assert_eq!(ct_resp.status, StatusCode::OK);
     assert_eq!(captured_uds.lock().unwrap().len(), uds_before_ct);
 
-    // 5. `vm_supports_count_tokens_prompt_spec` capability gate (legacy OFF vs cap ON vs non-CRAG OFF):
     assert!(
         !vm_supports_count_tokens_prompt_spec(&engine, &vm),
         "legacy CRAG slot without crag_count_tokens_prompt_spec_v1 must return false"
@@ -2733,7 +2864,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         !vm_supports_count_tokens_prompt_spec(&engine, &vm_non_crag),
         "non-CRAG dataplane must never advertise CRAG count_tokens prompt_spec delegation"
     );
-    // Live runtime_capabilities override also enables the gate on a CRAG slot:
     if let Some(rt) = engine.config_snapshot().get_node_rt(vm.node_key.as_str()) {
         rt.inner.lock().runtime_capabilities.insert(
             gateway_store::CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1.to_owned(),
@@ -2745,8 +2875,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         "live runtime_capabilities must enable crag_count_tokens_prompt_spec_v1"
     );
 
-    // 6. #4129 `vm_supports_request_cache_ttl_none` gate (legacy OFF vs record cap ON vs
-    //    non-CRAG OFF vs live runtime_capabilities ON).
     assert!(
         !vm_supports_request_cache_ttl_none(&engine, &vm),
         "CRAG slot without request_cache_ttl_none must never receive cache_ttl none"
@@ -2755,8 +2883,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     vm_none.kernel_capabilities.push(CompactString::const_new(
         gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
     ));
-    // The previous live report advertises count_tokens only. An installed capability
-    // is a fallback only before a runtime report arrives (#4718).
     assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none));
     engine
         .config_snapshot()
@@ -2781,11 +2907,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         "live runtime_capabilities must enable request_cache_ttl_none"
     );
 
-    // 7. dofastted/vm2api#4560: same-OS Linux caller on a CRAG 6.0.33 / 6.0.34 slot whose
-    //    record lacks `caller_cwd*` (stale `manifest.json`) but whose live `/internal/health`
-    //    advertises it: `caller_cwd` is kept verbatim (#4327), and the slot-home `# Memory`
-    //    directory those kernels write reaches the client (stream and non-stream) as the
-    //    client's own directory, even though nothing else is rewritten.
     let mut vm_linux = vm.clone();
     vm_linux.persona_preset = Some("official_full".to_owned());
     vm_linux.kernel_capabilities = vec![
@@ -2794,9 +2915,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     ];
     fleet.vms.lock().unwrap()[0] = vm_linux.clone();
     assert!(!vm_accepts_caller_cwd(&engine, &vm_linux));
-    // Seed topology-owned capabilities first (including an explicit `false` override), then apply
-    // an atomic `runtime_capabilities_add` delta matching `apply_probe_answer` so existing topology
-    // entries are preserved while `caller_cwd_env_passthrough_v1` activates immediately.
     engine.update_telemetry_from(
         scheduler_proto::TelemetrySource::ControlPlane,
         scheduler_proto::TelemetryBatchRequest {
@@ -2946,8 +3064,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                 .contains("/home/alice/win-repo/src/lib.rs"),
             "{label}"
         );
-        // Same-OS: the client's own memory dir is what a crag#124 kernel shows in `system[3]`,
-        // so it must reach the kernel verbatim (no forward rewrite to the slot-home dir).
         assert!(
             env["body"]["messages"]
                 .to_string()
@@ -2961,13 +3077,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     uds_handle.abort();
 }
 
-/// Round-3 Codex 6.3 regressions on PR #4622:
-/// - P1: Real VM record with `fingerprint.username = "guestbob"` != `machine_profile.work_root =
-///   "/home/profilealice/work"` parsed via `parse_vm_runtime_record` must reverse-map both
-///   CRAG 6.0.33/34 (`/home/guestbob/.claude/projects/-home-guestbob/memory/`) and `crag#124`
-///   `/srv/app` (`/home/guestbob/.claude/projects/-srv-app/memory/`) tool calls and prose.
-/// - P2: Win32 target slot `# Memory` paths in chunked SSE `input_json_delta` (JSON-escaped
-///   double backslashes) must reverse-map cleanly back to the caller's memory directory.
 pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_memory_reverse_map() {
     use http_body_util::BodyExt;
     use hyper::server::conn::http1 as srv_http1;
@@ -3108,8 +3217,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
         }
     });
 
-    // Parse a REAL VM record where `fingerprint.username = "guestbob"` differs from
-    // `machine_profile.work_root = "/home/profilealice/work"`.
     let raw_vm = json!({
         "id": "vm-r3",
         "status": "running",
@@ -3196,8 +3303,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
         ..Default::default()
     };
 
-    // P1: Both `stream: false` and `stream: true` reverse-map `/home/guestbob` 6.0.33/34 +
-    // crag#124 `/srv/app` prose and chunked `input_json_delta` tool calls.
     for (label, stream) in [("guest-json", false), ("guest-sse", true)] {
         let body = Bytes::from(
             serde_json::to_vec(&json!({
@@ -3269,8 +3374,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
         }
     }
 
-    // P2: Win32 target slot `# Memory` in chunked SSE `input_json_delta` (JSON-escaped `\\`)
-    // restores back to the Linux caller's memory dir.
     let raw_win_vm = json!({
         "id": "vm-r3",
         "status": "running",
@@ -3294,18 +3397,17 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             "caller_cwd_env_passthrough_v1"
         ]
     });
-    let mut vm_win = gateway_store::parse_vm_runtime_record(
+    let vm_win = gateway_store::parse_vm_runtime_record(
         std::path::Path::new("/virtual"),
         &raw_win_vm,
         &json!({}),
     )
     .expect("parse win32 vm record");
-    // 3-OS retirement: Docker/KVM VM records on disk are transparently coerced to Linux.
-    assert_eq!(vm_win.slot_os_family.as_deref(), Some("linux"));
-    assert_eq!(vm_win.slot_work_root.as_deref(), Some("/home/slotwin/work"));
-    // Explicitly test generic Win32 SSE `# Memory` reverse-mapping for native non-Docker nodes.
-    vm_win.slot_os_family = Some("win32".into());
-    vm_win.slot_work_root = Some(r"C:\Users\slotwin\work".into());
+    assert_eq!(vm_win.slot_os_family.as_deref(), Some("win32"));
+    assert_eq!(
+        vm_win.slot_work_root.as_deref(),
+        Some(r"C:\Users\slotwin\work")
+    );
     fleet.0.lock().unwrap()[0] = vm_win;
     mode_win.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -3467,7 +3569,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
         device_id: None,
     };
 
-    // 1. Disconnected AFTER observing real non-zero usage + persona hide deduction.
     let observed = FlatUsage {
         input_tokens: Some(1_050),
         output_tokens: Some(200),
@@ -3520,6 +3621,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: Some("standard"),
             upstream_service_tier: Some("standard"),
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     );
     let (delta, staged) = pending.expect("499 with observed usage must emit billing delta");
@@ -3534,7 +3638,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(row.status, Some(499));
     assert_eq!(row.final_state.as_deref(), Some("cancelled"));
     assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
-    // Persona hide deducted 50 input and 100 cache_read.
     assert_eq!(row.input_tokens, 1_000);
     assert_eq!(row.output_tokens, 200);
     assert_eq!(row.cache_read_tokens, 400);
@@ -3561,8 +3664,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(lc_deltas[0].input_tokens, 1_000);
     assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
 
-    // An unsplit cache write on the cancellation path uses the same outbound TTL
-    // decision as a completed request.
     let mut unsplit_ctx = ctx.clone();
     unsplit_ctx.request_id = CompactString::const_new("req-499-unsplit");
     let unsplit = FlatUsage {
@@ -3605,6 +3706,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     )
     .expect("unsplit cancellation with observed usage must emit billing delta");
@@ -3622,7 +3726,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(unsplit_billed.len(), 1);
     assert!((unsplit_billed[0].cost_usd - 0.009).abs() < 1e-12);
 
-    // A Gemini prefix hit is already excluded from uncached input by the decoder.
     let observed_google = FlatUsage {
         input_tokens: Some(12),
         cache_read_input_tokens: Some(30),
@@ -3669,6 +3772,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     )
     .expect("Google cancellation with observed usage bills once");
@@ -3682,7 +3788,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!((delta.tokens_in, delta.cache_read), (12, 25));
     assert_eq!(observed_google.cache_read_input_tokens, Some(30));
 
-    // 2. Disconnected BEFORE any upstream usage was observed -> 0/NULL, no billing delta.
     let empty_usage = FlatUsage::default();
     let pending_empty = enqueue_client_cancelled_usage_log(
         None,
@@ -3720,6 +3825,9 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
             fast_mode: false,
             service_tier: None,
             upstream_service_tier: None,
+            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: None,
         }),
     );
     assert!(
@@ -3739,8 +3847,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
 pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncation() {
     let mut telemetry = RawAttemptTelemetry::default();
     let mut diagnostics = AttemptDiagnostics::default();
-    // Simulate a Raw SSE stream that emits message_start + message_delta (with 0 input_tokens
-    // overwrite attempt) + partial content_block_delta and then truncates without message_stop.
     let truncated_stream = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":4200,\"output_tokens\":2,\"cache_read_input_tokens\":18000,\"cache_creation_input_tokens\":1500,\"cache_creation\":{\"ephemeral_5m_input_tokens\":500,\"ephemeral_1h_input_tokens\":1000},\"service_tier\":\"standard\"}}}\n\n",
@@ -3751,7 +3857,6 @@ pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_o
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"cut-mid-frame"
     );
-    // Feed in small arbitrary chunks to verify cross-chunk boundary framing.
     for chunk in truncated_stream.as_bytes().chunks(37) {
         telemetry.observe(chunk, &mut diagnostics);
     }
@@ -3777,7 +3882,6 @@ pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_o
     assert_eq!(telemetry.observed_extra_billing.web_search_requests, 3);
     assert_eq!(telemetry.observed_extra_billing.advisor_usage.len(), 1);
 
-    // Stream with zero usage frames must never fabricate tokens.
     let mut no_usage_tel = RawAttemptTelemetry::default();
     let mut no_usage_diag = AttemptDiagnostics::default();
     no_usage_tel.observe(
@@ -3969,7 +4073,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
         device_id: None,
     };
 
-    // 1. Observed usage + persona_hide deducted & billed on Drop.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -4022,7 +4125,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     assert_eq!(deltas[0].tokens_in, 1_000);
     assert_eq!(deltas[0].cache_read, 400);
 
-    // An observed Responses snapshot must settle once even if the downstream disappears.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -4074,7 +4176,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     assert_eq!(debits.len(), 1);
     assert_eq!(Some(debits[0].cost_usd), rows[0].actual_cost);
 
-    // 2. reset_attempt_observed_billing clears stale usage after retry/failover -> 0 billed.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -4107,7 +4208,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(auth_store.take_deltas().is_empty());
 
-    // 3. mark_finalized prevents duplicate 499 / double-billing if dropped after 200 commit.
     {
         let mut g = ClientCancelDropGuard::new(
             Arc::clone(&engine),
@@ -4206,7 +4306,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
     let _uds_guard = TempFileDrop(uds_path.clone());
     let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
 
-    // Queue of per-request SSE chunks to emit before pausing indefinitely.
     let next_chunks: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Bytes>>>> =
         Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let chunk_sent_notify = Arc::new(tokio::sync::Notify::new());
@@ -4232,7 +4331,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
                                 }
                             }
                             sent.notify_one();
-                            // Hold stream open until client drops connection.
                             tx.closed().await;
                         });
                         let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -4396,7 +4494,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         }
     };
 
-    // Case A: crag-uds non-stream native Anthropic cancelled after message_start + delta.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             concat!(
@@ -4427,7 +4524,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
                 tokio::time::sleep(Duration::from_millis(60)).await;
             } => {}
         }
-        // Drop the in-flight future to simulate client disconnect mid-generation.
         drop(fut);
 
         let rows = log_sink.take_usage_rows();
@@ -4453,7 +4549,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         assert_eq!(deltas[0].cache_write, 600);
     }
 
-    // Case B: crag-uds streaming pre-commit cancel in SseMode::Verified after message_start + message_delta.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             concat!(
@@ -4504,8 +4599,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         assert_eq!(deltas[0].cache_read, 8_000);
     }
 
-    // Case C: crag-uds non-stream decoded/collected path (stop_sequences activates ClientOutputLimiter,
-    // bypassing native_anthropic_nonstream_eligible) cancelled mid-SSE.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             concat!(
@@ -4556,7 +4649,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         assert_eq!(deltas[0].cache_read, 300);
     }
 
-    // Case D: crag-uds pre-commit cancel BEFORE any usage arrives -> MUST NOT fabricate tokens or bill.
     {
         next_chunks
             .lock()
@@ -4976,7 +5068,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         }
     };
 
-    // Case A: craggemini non-stream cancelled mid-SSE after usageMetadata arrived.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":400,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":20,\"totalTokenCount\":1250}}\n\n",
@@ -5011,7 +5102,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         assert_eq!(deltas[0].cache_read, 400);
     }
 
-    // Case B: craggemini streaming post-commit cancel after intermediate usageMetadata.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"chunk1\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":250,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":10,\"totalTokenCount\":1025}}\n\n",
@@ -5024,8 +5114,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         let UnifiedExecutionOutcome::Stream(mut stream_resp) = outcome else {
             panic!("expected stream response");
         };
-        // Hold the first frame in a capacity-one channel. The next frame blocks
-        // the pump for several lease ticks while the independent guard renews.
         tokio::time::timeout(Duration::from_secs(2), async {
             while stream_resp.body_rx.capacity() != 0 {
                 tokio::task::yield_now().await;
@@ -5068,7 +5156,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         assert_eq!(deltas[0].cache_read, 250);
     }
 
-    // Case C: craggemini streaming post-commit cancel with NO usageMetadata yet -> 0 tokens, no fabrication.
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"no-usage-yet\"}]}}]}\n\n",
@@ -5394,7 +5481,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
         device_id: None,
     };
 
-    // 1a. Non-streaming (native Anthropic JSON) -> persists PASS_INTERCEPT
     mode.store(0, Ordering::SeqCst);
     let out_ns = runner
         .execute_unified(make_anthropic_req("req-int-nonstream", false))
@@ -5405,7 +5491,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_ns.len(), 1);
     assert_eq!(rows_ns[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 1b. Non-streaming (collected cross-protocol: OpenAI Chat -> Anthropic) -> persists PASS_INTERCEPT
     mode.store(0, Ordering::SeqCst);
     let out_ns_col = runner
         .execute_unified(UnifiedRequestContext {
@@ -5435,7 +5520,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_ns_col.len(), 1);
     assert_eq!(rows_ns_col[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 2a. Streaming (raw SSE fast-path) -> persists PASS_INTERCEPT
     mode.store(1, Ordering::SeqCst);
     let out_raw = runner
         .execute_unified(make_anthropic_req("req-int-stream-raw", true))
@@ -5449,7 +5533,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_raw.len(), 1);
     assert_eq!(rows_raw[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 2b. Streaming (decoded stream path: OpenAI Chat inbound -> Anthropic upstream) -> persists PASS_INTERCEPT
     mode.store(1, Ordering::SeqCst);
     let out_dec = runner
         .execute_unified(UnifiedRequestContext {
@@ -5480,7 +5563,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_dec.len(), 1);
     assert_eq!(rows_dec[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 3. Terminal error (upstream non-retryable 400) -> persists PASS_INTERCEPT
     mode.store(2, Ordering::SeqCst);
     let out_err = runner
         .execute_unified(make_anthropic_req("req-int-terminal-err", false))
@@ -5493,7 +5575,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     assert_eq!(gate.write_backs.load(Ordering::SeqCst), 1);
 
-    // 3b. The same upstream 400 from an account outside the scope writes nothing back.
     gate.out_of_scope.store(true, Ordering::SeqCst);
     let out_scope = runner
         .execute_unified(make_anthropic_req("req-int-out-of-scope", false))
@@ -5507,7 +5588,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     gate.out_of_scope.store(false, Ordering::SeqCst);
     wait_for_usage(Arc::clone(&log_sink)).await;
 
-    // 3c. A downgrade releases the reviewed lease and reselects once with the new model.
     mode.store(0, Ordering::SeqCst);
     gate.downgrade_mode.store(true, Ordering::SeqCst);
     let (reviews, dispatched) = (
@@ -5533,12 +5613,10 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
     gate.downgrade_mode.store(false, Ordering::SeqCst);
 
-    // The gate judges the selected account, whose platform comes from the node.
     let account = gate.accounts.lock().unwrap().last().cloned().unwrap();
     assert_eq!(account["id"], "ant-int");
     assert_eq!(account["platform"], "anthropic");
 
-    // 4. Post-selection block -> BLOCK_INTERCEPT, nothing dispatched, lease released
     let dispatched = hits.load(Ordering::SeqCst);
     gate.block_mode.store(true, Ordering::SeqCst);
     let out_blk = runner
@@ -5586,8 +5664,6 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         ..FlatUsage::default()
     };
 
-    // 1. Codex `-fast` alias rewritten to base `up_model = "gpt-5.5"` with omitted/default
-    //    inbound service_tier must still bill at `priority` (2.5x) and write `openai:<acct>`.
     for (req_id, inbound_tier) in [
         ("req_codex_fast_none", None),
         ("req_codex_fast_def", Some("default")),
@@ -5618,8 +5694,6 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         .await;
     }
 
-    // 2. When Codex `account_id` falls back to `slot_id`, `usage_account_id` must stay `None`
-    //    instead of writing a bare `vm-09` into lifetime accounting.
     record_usage_and_billing_standalone(
         None,
         &auth_store_dyn,
@@ -5664,7 +5738,6 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
     assert_eq!(rows[2].service_tier.as_deref(), Some("standard"));
     assert!((rows[2].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
 
-    // 3. Client-cancelled Codex `-fast` request also promotes `priority` and keeps canonical usage_account_id.
     let cancel_ctx = make_ctx("req_codex_fast_cancel");
     let cancel_billing = CancelledUsageBilling {
         auth_store: &auth_store_dyn,
@@ -5678,6 +5751,9 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         fast_mode: false,
         service_tier: None,
         upstream_service_tier: None,
+        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+        outbound_service_tier: None,
+        service_tier_trace: None,
     };
     let _ = enqueue_client_cancelled_usage_log(
         None,
@@ -5713,4 +5789,676 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
     );
     assert_eq!(cancel_rows[0].service_tier.as_deref(), Some("fast"));
     assert!((cancel_rows[0].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+}
+
+pub(super) async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_merge() {
+    use super::super::billing_and_logging::{
+        build_service_tier_trace, record_usage_and_billing_standalone,
+    };
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let price_catalog = Arc::new(PriceCatalog::new());
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn LogSink> = log_sink.clone();
+
+    let usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        cache_read_input_tokens: Some(20_000),
+        ..Default::default()
+    };
+    let make_ctx = |req_id: &str| UnifiedRequestContext {
+        request_id: CompactString::new(req_id),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::new(),
+        api_key: ApiKeyAuthRecord {
+            id: CompactString::const_new("key_tier_optb"),
+            status: CompactString::const_new("active"),
+            rate_multiplier: 1.5,
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+    };
+
+    // 1) force_fast sends priority, upstream echoes default -> Option B bills standard
+    let trace_opt_b = build_service_tier_trace(
+        PoolServiceTierPolicy::ForceFast,
+        "gpt-5.5",
+        None,
+        Some("priority"),
+        None,
+    );
+    let mut diag_with_ctx = AttemptDiagnostics::default();
+    diag_with_ctx
+        .error_details
+        .insert("context_limit_observe".into(), json!({"observed": 123}));
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_echo_default"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            diagnostics: diag_with_ctx,
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: trace_opt_b,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 2) force_fast sends priority, no upstream echo -> bills fast (priority)
+    let trace_no_echo = build_service_tier_trace(
+        PoolServiceTierPolicy::ForceFast,
+        "gpt-5.5",
+        Some("default"),
+        Some("priority"),
+        None,
+    );
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_no_echo"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: None,
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: trace_no_echo,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 3) force_fast + client -fast alias + upstream echoes default -> Option B bills standard
+    let direct_tier = super::super::billing_and_logging::resolve_effective_billing_service_tier(
+        TargetChannel::CodexOAuth,
+        "gpt-5.4-fast",
+        "gpt-5.4",
+        PoolServiceTierPolicy::ForceFast,
+        Some("priority"),
+        Some("default"),
+        None,
+    );
+    assert_eq!(direct_tier, Some("default"));
+    assert!(
+        !super::super::billing_and_logging::resolve_effective_billing_fast_mode(
+            PoolServiceTierPolicy::ForceFast,
+            true,
+            direct_tier,
+        )
+    );
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_ff_alias_echo_default"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::ForceFast,
+                "gpt-5.5-fast",
+                None,
+                Some("priority"),
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 3b) follow_client + client -fast alias + upstream echoes default -> bills fast (unchanged)
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_follow_alias_echo_default"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        true,
+        None,
+        150,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: Some("default".to_owned()),
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: Some("priority".to_owned()),
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::FollowClient,
+                "gpt-5.5-fast",
+                None,
+                Some("priority"),
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 4) force_standard + client -fast alias -> MUST bill standard (plugs pricing.rs fallback too)
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_fs_alias"),
+        None,
+        "gpt-5.5-fast",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        Some("priority"),
+        120,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: None,
+            service_tier_policy: PoolServiceTierPolicy::ForceStandard,
+            outbound_service_tier: None,
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::ForceStandard,
+                "gpt-5.5-fast",
+                Some("priority"),
+                None,
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 5) follow_client with no client tier -> MUST NOT bloat error_details with service_tier_trace
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_follow_plain"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-01",
+        "acct-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            service_tier_trace: build_service_tier_trace(
+                PoolServiceTierPolicy::FollowClient,
+                "gpt-5.5",
+                None,
+                None,
+                None,
+            ),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    let deltas = auth_store.take_deltas();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(deltas.len(), 6);
+    for (row, delta) in rows.iter().zip(deltas.iter()) {
+        assert!(
+            (delta.cost_usd - row.actual_cost.unwrap_or(0.0)).abs() < 1e-12,
+            "BillingDelta must match UsageLogRow actual_cost"
+        );
+    }
+
+    assert_eq!(rows[0].service_tier.as_deref(), Some("standard"));
+    assert_eq!(rows[0].upstream_service_tier.as_deref(), Some("default"));
+    assert!((rows[0].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+    let err0: Value = serde_json::from_str(rows[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(err0["context_limit_observe"]["observed"], 123);
+    assert_eq!(err0["service_tier_trace"]["policy"], "force_fast");
+    assert_eq!(err0["service_tier_trace"]["outbound"], "priority");
+
+    assert_eq!(rows[1].service_tier.as_deref(), Some("fast"));
+    assert!((rows[1].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+
+    assert_eq!(rows[2].service_tier.as_deref(), Some("standard"));
+    assert!((rows[2].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+
+    assert_eq!(rows[3].service_tier.as_deref(), Some("fast"));
+    assert!((rows[3].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+
+    assert_eq!(rows[4].service_tier.as_deref(), Some("standard"));
+    assert!((rows[4].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+    let err4: Value = serde_json::from_str(rows[4].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(err4["service_tier_trace"]["policy"], "force_standard");
+    assert_eq!(err4["service_tier_trace"]["outbound"], "standard");
+
+    assert_eq!(rows[5].service_tier.as_deref(), Some("standard"));
+    assert!(
+        rows[5].error_details.is_none(),
+        "plain follow_client request must not write service_tier_trace"
+    );
+
+    // 5b) is_unsupported_service_tier_400 classifier precision
+    for (status, body) in [
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Unsupported parameter: 'service_tier' value 'priority'"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown parameter: 'service_tier'"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","code":"invalid_value","message":"Invalid value: 'priority' for 'service_tier'"}}"#,
+        ),
+        (
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":{"message":"service_tier is not supported for this model"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"This endpoint does not support service_tier"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"service_tier is not available on this tier"}}"#,
+        ),
+    ] {
+        assert!(
+            super::super::attempt_prep::is_unsupported_service_tier_400(status, body),
+            "expected true for {status} {body}"
+        );
+    }
+    for (status, body) in [
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Insufficient balance for priority service_tier"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Quota exceeded while serving service_tier=priority"}}"#,
+        ),
+        (
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Temporary capacity limit for service_tier priority"}}"#,
+        ),
+        (
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"Unsupported parameter: 'service_tier'"}}"#,
+        ),
+    ] {
+        assert!(
+            !super::super::attempt_prep::is_unsupported_service_tier_400(status, body),
+            "expected false for {status} {body}"
+        );
+    }
+
+    // 6) Cancel billing under force_standard (-fast alias) and force_fast (no echo vs default echo)
+    let cancel_cases = [
+        (
+            "req_cancel_fs",
+            "gpt-5.5-fast",
+            PoolServiceTierPolicy::ForceStandard,
+            None,
+            None,
+            "standard",
+            0.81,
+        ),
+        (
+            "req_cancel_ff_no_echo",
+            "gpt-5.5",
+            PoolServiceTierPolicy::ForceFast,
+            Some("priority"),
+            None,
+            "fast",
+            2.025,
+        ),
+        (
+            "req_cancel_ff_echo_default",
+            "gpt-5.5",
+            PoolServiceTierPolicy::ForceFast,
+            Some("priority"),
+            Some("default"),
+            "standard",
+            0.81,
+        ),
+    ];
+    for (req_id, req_model, policy, out_tier, up_tier, expect_tier, expect_cost) in cancel_cases {
+        let trace = build_service_tier_trace(policy, req_model, None, out_tier, None);
+        let cancel_ctx = make_ctx(req_id);
+        let (delta, staged) = enqueue_client_cancelled_usage_log(
+            None,
+            &log_sink_dyn,
+            None,
+            &cancel_ctx,
+            req_model,
+            Some("gpt-5.5"),
+            true,
+            ResolvedRequestLog::default(),
+            Instant::now(),
+            Some("vm-01"),
+            Some("acct-1"),
+            Some("openai:acct-1"),
+            Some("codex-uds"),
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(CancelledUsageBilling {
+                auth_store: &auth_store_dyn,
+                price_catalog: &price_catalog,
+                inbound_json: None,
+                target_channel: TargetChannel::CodexOAuth,
+                observed_usage: Some(&usage),
+                extra_billing: None,
+                persona_hide: None,
+                cache_ttl: None,
+                fast_mode: out_tier == Some("priority"),
+                service_tier: up_tier.or(out_tier),
+                upstream_service_tier: up_tier,
+                service_tier_policy: policy,
+                outbound_service_tier: out_tier,
+                service_tier_trace: trace.as_ref(),
+            }),
+        )
+        .expect("cancelled usage delta");
+        auth_store_dyn
+            .record_billing_delta_with_stage(delta.clone(), staged)
+            .await
+            .unwrap();
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].service_tier.as_deref(),
+            Some(expect_tier),
+            "{req_id}"
+        );
+        assert!(
+            (rows[0].total_cost.unwrap_or(0.0) - expect_cost).abs() < 1e-6,
+            "{req_id}: {:?}",
+            rows[0].total_cost
+        );
+        assert!(
+            (delta.cost_usd - rows[0].actual_cost.unwrap_or(0.0)).abs() < 1e-12,
+            "{req_id}: cancel delta must match row actual_cost"
+        );
+        assert!(
+            rows[0]
+                .error_details
+                .as_deref()
+                .unwrap_or("")
+                .contains("service_tier_trace")
+        );
+    }
+
+    // 7) Speed-priced model (modes.fast, e.g. claude-opus-5-5) on ApiDirect(OpenAiResponses):
+    //    - follow_client + client service_tier="fast" (sanitized to outbound None) keeps fast billing
+    //    - force_fast + outbound priority + upstream echoes default -> Option B bills standard (normal + cancel)
+    //    - force_standard + client service_tier="fast" -> bills standard
+    let speed_usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        ..Default::default()
+    };
+    let speed_base_input = |speed: Option<&str>| crate::pricing::UnifiedPricingInput {
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        speed: speed.map(str::to_owned),
+        channel: crate::pricing::PricingChannelContext {
+            via: Some("api_direct".to_owned()),
+            auth_method: Some("api_key".to_owned()),
+        },
+        ..Default::default()
+    };
+    let std_claude_cost = price_catalog
+        .calculate_cost("claude-opus-5-5", &speed_base_input(None), 1.5, 0)
+        .total_cost;
+    let fast_claude_cost = price_catalog
+        .calculate_cost("claude-opus-5-5", &speed_base_input(Some("fast")), 1.5, 0)
+        .total_cost;
+    assert!(
+        fast_claude_cost > std_claude_cost,
+        "claude-opus-5-5 must have distinct modes.fast pricing ({fast_claude_cost} vs {std_claude_cost})"
+    );
+
+    // 7a) follow_client: fast_mode=true preserved even when outbound service_tier is None
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_follow_fast"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        Some("fast"),
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::FollowClient,
+            outbound_service_tier: None,
+            upstream_service_tier: None,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 7b) force_fast + outbound priority + upstream echoes default -> Option B bills standard
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_ff_echo_default"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            upstream_service_tier: Some("default".to_owned()),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    // 7c) force_fast + outbound priority + no echo -> bills fast
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_speed_ff_no_echo"),
+        None,
+        "claude-opus-5-5",
+        "claude-opus-5-5",
+        "ep-1",
+        "ep-1",
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        &speed_usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        true,
+        None,
+        100,
+        None,
+        UnifiedUsageLogMeta {
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority".to_owned()),
+            upstream_service_tier: None,
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let speed_rows = log_sink.take_usage_rows();
+    assert_eq!(speed_rows.len(), 3);
+    assert_eq!(speed_rows[0].speed.as_deref(), Some("fast"));
+    assert!((speed_rows[0].total_cost.unwrap_or(0.0) - fast_claude_cost).abs() < 1e-6);
+    assert_eq!(speed_rows[1].speed.as_deref(), Some("standard"));
+    assert!((speed_rows[1].total_cost.unwrap_or(0.0) - std_claude_cost).abs() < 1e-6);
+    assert_eq!(speed_rows[2].speed.as_deref(), Some("fast"));
+    assert!((speed_rows[2].total_cost.unwrap_or(0.0) - fast_claude_cost).abs() < 1e-6);
+
+    // 7d) Cancel path under force_fast + upstream echoes default -> also bills standard
+    let cancel_speed_ctx = make_ctx("req_speed_cancel_ff_echo_default");
+    let (cancel_delta, cancel_staged) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &cancel_speed_ctx,
+        "claude-opus-5-5",
+        Some("claude-opus-5-5"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("ep-1"),
+        Some("ep-1"),
+        None,
+        Some("api_direct"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            observed_usage: Some(&speed_usage),
+            extra_billing: None,
+            persona_hide: None,
+            cache_ttl: None,
+            fast_mode: true,
+            service_tier: Some("default"),
+            upstream_service_tier: Some("default"),
+            service_tier_policy: PoolServiceTierPolicy::ForceFast,
+            outbound_service_tier: Some("priority"),
+            service_tier_trace: None,
+        }),
+    )
+    .expect("cancelled speed delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(cancel_delta.clone(), cancel_staged)
+        .await
+        .unwrap();
+    let cancel_speed_rows = log_sink.take_usage_rows();
+    assert_eq!(cancel_speed_rows.len(), 1);
+    assert_eq!(cancel_speed_rows[0].speed.as_deref(), Some("standard"));
+    assert!((cancel_speed_rows[0].total_cost.unwrap_or(0.0) - std_claude_cost).abs() < 1e-6);
 }

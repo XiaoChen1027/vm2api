@@ -818,6 +818,11 @@ async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_own
 }
 
 #[tokio::test]
+async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset() {
+    gemini_tool_continuation::gemini_stand_in_session_hits_do_not_repeat_the_switch_reset().await;
+}
+
+#[tokio::test]
 async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
     gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
 }
@@ -883,6 +888,31 @@ async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_share
 #[tokio::test]
 async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes() {
     inbound_gates_and_count_tokens::anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass().await;
 }
 
 #[tokio::test]

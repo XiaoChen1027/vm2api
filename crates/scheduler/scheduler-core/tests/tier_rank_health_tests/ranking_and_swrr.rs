@@ -1,5 +1,3 @@
-//! Tier ordering, active/standby precedence, SWRR, intra-tier strategies, held seats, quota headroom, probe budget, and telemetry.
-
 use super::fixtures::{BAN_T0, boot_pool, member, node_cfg, release_err, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -30,7 +28,6 @@ pub(super) async fn active_strictly_beats_standby_even_with_lower_tier() {
     let r1 = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
     assert_eq!(r1.selected_node.node_key, "claude_vm:act");
 
-    // Once active is full, standby takes overflow
     let r2 = eng.acquire(req("r2", "p1", "m", "s2")).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:sb");
 
@@ -220,6 +217,195 @@ pub(super) async fn swrr_distributes_proportionally_by_sub_weight() {
     assert_eq!(counts["claude_vm:b"], 10);
 }
 
+fn codex_pool(
+    strategy: IntraTierStrategy,
+    weights: &[u32],
+) -> (SchedulerEngine, Arc<scheduler_core::ManualClock>) {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut pool = PoolConfig {
+        id: "quota".into(),
+        intra_tier_strategy: strategy,
+        unbound_idle_first_window_seconds: 0,
+        ..Default::default()
+    };
+    let mut nodes = vec![];
+    for (i, &weight) in weights.iter().enumerate() {
+        let id = i.to_string();
+        let key = format!("codex_vm:{i}");
+        let mut m = member(&key, &id, MemberRole::Active, i as i32);
+        m.node_type = NodeType::CodexVm;
+        pool.members.push(m);
+        let mut node = node_cfg(&key, &id, 5, weight, weight / 10, 0);
+        node.node_type = NodeType::CodexVm;
+        node.provider = Provider::Openai;
+        node.protocol = Some("openai".into());
+        nodes.push(node);
+    }
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    (engine, clock)
+}
+
+fn report_usage(eng: &SchedulerEngine, used: &[f32]) {
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: used
+                .iter()
+                .enumerate()
+                .map(|(i, &pct)| NodeTelemetryUpdate {
+                    node_key: format!("codex_vm:{i}").into(),
+                    quota_util_5h_pct: Some(pct),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    );
+}
+
+async fn codex_turn(eng: &SchedulerEngine, session: usize, turn: usize) -> usize {
+    let mut request = req(
+        &format!("r{session}-{turn}"),
+        "quota",
+        "gpt-6",
+        &format!("s{session}"),
+    );
+    request.model_family = ModelFamily::Openai;
+    request.protocol = "openai".into();
+    let r = eng.acquire(request).await.unwrap();
+    if turn > 0 {
+        assert_eq!(r.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    }
+    assert!(
+        eng.commit(CommitRequest {
+            lease_id: r.lease_id.clone()
+        })
+        .ok
+    );
+    release_ok(eng, &r.lease_id);
+    r.selected_node.node_id.parse().unwrap()
+}
+
+#[tokio::test]
+async fn quota_balanced_rotates_within_one_telemetry_window() {
+    for (weights, used, expected) in [
+        (vec![100, 100], vec![10., 75.], vec![81, 6]),
+        (vec![80, 50], vec![50., 5.], vec![20, 45]),
+        (vec![100, 100, 100], vec![0., 60.], vec![100, 16, 49]),
+        (vec![80, 50], vec![], vec![80, 50]),
+        (vec![100, 100], vec![0., 85.], vec![100, 5]),
+    ] {
+        let (eng, _) = codex_pool(IntraTierStrategy::QuotaBalanced, &weights);
+        let mut counts = vec![0; weights.len()];
+        report_usage(&eng, &used);
+        let mut live = eng.live_snapshot().pools.remove(0).ranked_nodes;
+        live.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        assert_eq!(
+            live.iter()
+                .map(|n| n.effective_sub_weight)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for session in 0..expected.iter().sum::<u32>() {
+            counts[codex_turn(&eng, session as usize, 0).await] += 1;
+        }
+        assert_eq!(counts, expected, "weights={weights:?} used={used:?}");
+    }
+}
+
+#[tokio::test]
+async fn quota_balanced_uses_the_tighter_window_without_crossing_roles_or_tiers() {
+    let (eng, _) = codex_pool(IntraTierStrategy::QuotaBalanced, &[100; 4]);
+    let mut cfg = eng.config_snapshot().raw.clone();
+    cfg.pools[0].members[3].member_role = MemberRole::Standby;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: cfg
+        })
+        .applied
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: [Some(75.), None, Some(0.), Some(0.)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, weekly)| NodeTelemetryUpdate {
+                    node_key: format!("codex_vm:{i}").into(),
+                    quota_reset_7d_at_ms: Some(Some(
+                        BAN_T0 + (if i == 2 { 36 } else { 12 }) * 3_600_000,
+                    )),
+                    quota_util_5h_pct: weekly.map(|_| 0.),
+                    quota_util_7d_pct: weekly,
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    );
+    let ranked = eng.live_snapshot().pools.remove(0).ranked_nodes;
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|n| (n.tier, n.effective_sub_weight))
+            .collect::<Vec<_>>(),
+        [(7, 6), (7, 6), (6, 100), (7, 100)]
+    );
+    for i in 0..8 {
+        assert!(codex_turn(&eng, i, 0).await < 2);
+    }
+}
+
+#[tokio::test]
+async fn quota_balanced_mixed_plans_keep_heavy_sessions_pinned() {
+    let weights = [100, 100, 80, 50];
+    for sessions in [10, 15, 20] {
+        let mut spreads = vec![];
+        for strategy in [
+            IntraTierStrategy::Balanced,
+            IntraTierStrategy::QuotaBalanced,
+        ] {
+            let (eng, clock) = codex_pool(strategy, &weights);
+            let mut usage = [0u32; 4];
+            let mut counts = [0; 4];
+            let mut used = [0.0f32; 4];
+            for session in 0..sessions {
+                let node = codex_turn(&eng, session, 0).await;
+                counts[node] += 1;
+                for turn in 0..5 {
+                    if turn > 0 {
+                        assert_eq!(codex_turn(&eng, session, turn).await, node);
+                    }
+                    usage[node] += if session == 0 { 120 } else { 6 };
+                    used[node] = usage[node] as f32 * 10. / weights[node] as f32;
+                    clock.advance_ms(3_600_000 / sessions as u64 / 5);
+                    report_usage(&eng, &used);
+                }
+            }
+            let spread = used.iter().copied().reduce(f32::max).unwrap()
+                - used.iter().copied().reduce(f32::min).unwrap();
+            println!(
+                "{sessions}/h {strategy:?} sessions={counts:?} units={usage:?} used_pct={used:?} spread={spread}"
+            );
+            spreads.push(spread);
+        }
+        assert!(spreads[1] < spreads[0], "{sessions}/h {spreads:?}");
+    }
+}
+
 pub(super) async fn explain_dry_run_never_mutates_swrr_or_inflight() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
@@ -281,7 +467,6 @@ pub(super) async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overf
         vec![],
     );
 
-    // Bind session s_sticky to node `a`
     let r0 = eng.acquire(req("r0", "p1", "m", "s_sticky")).await.unwrap();
     assert_eq!(r0.selected_node.node_key, "claude_vm:a");
     eng.commit(CommitRequest {
@@ -289,7 +474,6 @@ pub(super) async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overf
     });
     release_ok(&eng, &r0.lease_id);
 
-    // Hammer sticky hits on `a` 5 times -> MoveRound shifts SWRR credit to `b`!
     for i in 1..=5 {
         let r = eng
             .acquire(req(&format!("st_{i}"), "p1", "m", "s_sticky"))
@@ -300,7 +484,6 @@ pub(super) async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overf
         release_ok(&eng, &r.lease_id);
     }
 
-    // Next fresh sessions MUST pick `b` multiple times to rebalance credit!
     let mut b_picks = 0;
     for i in 0..4 {
         let r = eng
@@ -319,7 +502,6 @@ pub(super) async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overf
 }
 
 pub(super) async fn live_snapshot_attributes_session_queue_to_the_sticky_node_only() {
-    // Two identical nodes; session s_sticky pins to `a` after one committed turn.
     let pool = PoolConfig {
         id: CompactString::const_new("p_q_attr"),
         members: vec![
@@ -338,7 +520,6 @@ pub(super) async fn live_snapshot_attributes_session_queue_to_the_sticky_node_on
         vec![],
     );
 
-    // Establish the sticky pin on `a`.
     let r0 = eng
         .acquire(req("r0", "p_q_attr", "m", "s_sticky"))
         .await
@@ -357,7 +538,6 @@ pub(super) async fn live_snapshot_attributes_session_queue_to_the_sticky_node_on
         "session must stay pinned"
     );
 
-    // A second turn of the same session now queues behind the in-flight holder.
     let r2 = tokio::spawn({
         let eng = eng.clone();
         async move { eng.acquire(req("r2", "p_q_attr", "m", "s_sticky")).await }
@@ -393,7 +573,6 @@ pub(super) async fn live_snapshot_attributes_session_queue_to_the_sticky_node_on
 }
 
 pub(super) async fn fill_ordered_and_balanced_intra_tier_strategies() {
-    // 1. Fill: prefers loaded node that still has free capacity
     let pool_fill = PoolConfig {
         id: CompactString::const_new("p_fill"),
         intra_tier_strategy: IntraTierStrategy::Fill,
@@ -428,7 +607,6 @@ pub(super) async fn fill_ordered_and_balanced_intra_tier_strategies() {
     release_ok(&eng_fill, &rf1.lease_id);
     release_ok(&eng_fill, &rf2.lease_id);
 
-    // 2. Ordered: strictly respects member_order ascending
     let pool_ord = PoolConfig {
         id: CompactString::const_new("p_ord"),
         intra_tier_strategy: IntraTierStrategy::Ordered,
@@ -454,7 +632,6 @@ pub(super) async fn fill_ordered_and_balanced_intra_tier_strategies() {
     assert_eq!(ro1.selected_node.node_key, "claude_vm:first");
     release_ok(&eng_ord, &ro1.lease_id);
 
-    // 3. Balanced: picks lowest load ratio
     let pool_bal = PoolConfig {
         id: CompactString::const_new("p_bal"),
         intra_tier_strategy: IntraTierStrategy::Balanced,
@@ -510,7 +687,6 @@ pub(super) async fn max_rpm_enforced_within_60s_window() {
         release_ok(&eng, &r.lease_id);
     }
 
-    // 3rd request hits n1 max_rpm=2 -> routes to n2!
     let r3 = eng.acquire(req("r3", "p1", "m", "s3")).await.unwrap();
     assert_eq!(r3.selected_node.node_key, "claude_vm:n2");
     release_ok(&eng, &r3.lease_id);
@@ -537,7 +713,6 @@ pub(super) async fn telemetry_updates_in_place_without_bumping_config_version_an
     );
 
     let ver_before = eng.health().config_version;
-    // Simulate blue/green handover-load.json filling n1 externally (2/2)
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -578,11 +753,9 @@ pub(super) async fn primary_session_cap_enforced_independently_of_subagents() {
         lease_id: p1.lease_id.clone(),
     });
 
-    // Second primary session cannot fit on n1 (max_primary_sessions=1) -> spills to n2
     let p2 = eng.acquire(req("p2", "p1", "m", "primary2")).await.unwrap();
     assert_eq!(p2.selected_node.node_key, "claude_vm:n2");
 
-    // Subagent of primary1 CAN still fit on n1!
     let mut sub = req("sub1", "p1", "m", "sub_of_p1");
     sub.parent_session_id = Some(CompactString::const_new("primary1"));
     let s1 = eng.acquire(sub).await.unwrap();
@@ -596,7 +769,6 @@ pub(super) async fn primary_session_cap_enforced_independently_of_subagents() {
 pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recovers() {
     use scheduler_core::ManualClock;
 
-    // 2026-06-01T22:00:00Z -> outside 09:00..18:00 UTC active_hours_window
     let t0_ms: u64 = 1_780_351_200_000;
     let clock = Arc::new(ManualClock::new(t0_ms));
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
@@ -666,12 +838,10 @@ pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_cl
         r
     };
 
-    // Saturate t9_seats (1/1)
     let hold_seats = eng
         .acquire(pin_req("p1", "claude_vm:t9_seats", "s_hold"))
         .await
         .unwrap();
-    // Active 429 model cooldown (30s) on t9_429_cd
     let l_cd = eng
         .acquire(pin_req("p2", "claude_vm:t9_429_cd", "s_cd"))
         .await
@@ -691,7 +861,6 @@ pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_cl
         exit_id: None,
         ..Default::default()
     });
-    // Soft 429 sink (no active cooldown: retry_after_sec=None) on t9_429_soft
     let l_soft = eng
         .acquire(pin_req("p3", "claude_vm:t9_429_soft", "s_soft"))
         .await
@@ -712,7 +881,6 @@ pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_cl
         ..Default::default()
     });
 
-    // Verify /live 2-state ordering: Tier-8 unrestricted ranks #0; ALL 5 Tier-9 restricted nodes sink below it!
     let live1 = eng.live_snapshot();
     let ant = live1
         .main_pools
@@ -735,7 +903,6 @@ pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_cl
         }
     }
 
-    // Normal acquire MUST choose Tier-8 unrestricted over ALL 5 Tier-9 restricted nodes!
     let pick1 = eng
         .acquire(req(
             "pick1",
@@ -748,12 +915,8 @@ pub(super) async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_cl
     assert_eq!(pick1.selected_node.node_key, "claude_vm:t8_ok");
     release_ok(&eng, &pick1.lease_id);
 
-    // Deterministic ManualClock auto-recovery (ZERO sleeps!):
-    // 1. Release held seat on t9_seats
     release_ok(&eng, &hold_seats.lease_id);
-    // 2. Advance clock 12 hours -> 2026-06-02T10:00:00Z (past 30s 429 cooldown AND inside 09:00..18:00 UTC window!)
     clock.advance_ms(12 * 3_600_000);
-    // 3. Drop soft quota warning on t9_soft_q & confirm healthy traffic clears soft 429 sink on t9_429_soft
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -833,7 +996,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
         ..Default::default()
     };
 
-    // 1. BALANCED: serial 40 reqs sharing ONE machine_id -> exact 30:10 (no L2 hijack!), 0 on Tier 7
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep_strat"),
         role: Role::Leader,
@@ -882,7 +1044,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
         "balanced 30:10 serial must not be hijacked by machine_sticky"
     );
 
-    // Balanced concurrent 8 held -> weighted load normalization maintains ~6:2, #17 spills to Tier 7
     let mut held = Vec::new();
     let (mut cw30, mut cw10) = (0usize, 0usize);
     for i in 0..8usize {
@@ -930,7 +1091,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
         release_ok(&eng, &lid);
     }
 
-    // 2. FILL: packs z_t9_w30 (member_order=2, sub_weight=30) 4/4 before a_t9_w10 (member_order=1), spills #9 to Tier 7
     eng.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: ConfigSnapshot {
@@ -968,7 +1128,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
     );
     assert_eq!(fill_seq[8], "t7_w100");
 
-    // 3. CACHE_FIRST: intra-tier L2 warm hit, intra-tier idle-first, ZERO cross-tier priority inversion!
     eng.sync_config(ConfigSyncRequest {
         config_version: 3,
         config_snapshot: ConfigSnapshot {
@@ -998,7 +1157,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
     );
     release_ok(&eng, &r_hit.lease_id);
 
-    // Seed machine home on Tier 7 while Tier 9 excluded -> next turn MUST promote back to Tier 9!
     let mut seed_t7 = req("cf_t7", "p_strat", "claude-sonnet-4-6", "cf_s3");
     seed_t7.machine_id = Some(CompactString::const_new("m_low_t7"));
     seed_t7.exclude_nodes = vec![
@@ -1024,8 +1182,6 @@ pub(super) async fn balanced_fill_cache_first_strict_priority_and_weight_invaria
 
 pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserves_legacy_default()
  {
-    // 1. Build a ClaudeVm pool with daily_session_gate enabled (limit=5) so we verify
-    //    5h quota, daily_sessions_used, kernel_busy, auth_dead, and proxy_ready end-to-end.
     let mut vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
     vm1.account_session_key = Some("claude_vm:vm1".into());
     let m1 = member("claude_vm:vm1", "vm1", MemberRole::Active, 1);
@@ -1064,7 +1220,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
         ..Default::default()
     });
 
-    // 2. When `dataplane_owned` is empty (default), legacy `Full` telemetry writes everything.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1085,10 +1240,8 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
     assert!(eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1")[0].is_none());
     assert!(n_legacy.kernel_busy);
 
-    // 3. Enable dataplane ownership for `ClaudeVm`.
     eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
-    // DataPlane writes authoritative dynamic state: 5h=88%, daily=5, busy=true, auth_dead.
     eng.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -1106,8 +1259,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
         },
     );
 
-    // 4. Stale ControlPlane telemetry AND misrouted external `Full` telemetry attempt to overwrite
-    //    5h=10%, daily=0, kernel_busy=false, schedulable=true, while legitimately setting proxy_ready=false.
     for stale_source in [TelemetrySource::ControlPlane, TelemetrySource::Full] {
         eng.update_telemetry_from(
             stale_source,
@@ -1133,7 +1284,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
         .iter()
         .find(|n| n.node_key == "claude_vm:vm1")
         .unwrap();
-    // DataPlane-owned dynamic fields MUST NOT be clobbered.
     let [five, seven] = eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1");
     assert_eq!(five.unwrap().used_pct, 88.0);
     assert!(seven.is_none());
@@ -1161,8 +1311,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
         "auth_dead reason was clobbered"
     );
 
-    // 5. Admin `/internal/v1/admin/unrest` unlocks auth_dead; `proxy_ready=false` written by
-    //    ControlPlane MUST immediately surface as `ProxyNotReady`.
     let unrest = eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
@@ -1186,8 +1334,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
         n_post_unrest.unavailable_reasons
     );
 
-    // 6. Restoring proxy_ready + clearing kernel_busy via DataPlane proves daily_sessions_used=5
-    //    is STILL enforced (not reset to 0 by stale ControlPlane!).
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -1228,10 +1374,6 @@ pub(super) async fn single_writer_telemetry_split_blocks_control_plane_clobber_a
 }
 
 pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions() {
-    // Reproduces the single-account hammering bug in mixed-weight sticky pools:
-    // 6 equal sw=10 accounts + 1 sw=1 account holding a busy sticky conversation.
-    // Previously, every sticky turn on the sw=1 node refunded `+tier_total` back to `last_picked`,
-    // pinning every fresh session onto the same sw=10 account endlessly.
     let pool = PoolConfig {
         id: CompactString::const_new("p_swrr_norefund"),
         intra_tier_strategy: IntraTierStrategy::Balanced,
@@ -1263,7 +1405,6 @@ pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fres
         vec![],
     );
 
-    // Pin a sticky session on `low` (sw=1) by temporarily excluding n1..n6.
     let mut seed_low = req(
         "seed_low",
         "p_swrr_norefund",
@@ -1285,7 +1426,6 @@ pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fres
     });
     release_ok(&eng, &r_low.lease_id);
 
-    // Interleave fresh sessions with sticky turns on `low` -> 6 fresh sessions MUST hit 6 distinct n1..n6!
     let mut fresh_nodes = Vec::new();
     for i in 0..6usize {
         let fresh = eng
@@ -1303,7 +1443,6 @@ pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fres
         });
         release_ok(&eng, &fresh.lease_id);
 
-        // Fire 2 sticky turns on `low` between every fresh session.
         for j in 0..2usize {
             let sticky_turn = eng
                 .acquire(req(
@@ -1379,7 +1518,6 @@ pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
         ..Default::default()
     });
 
-    // 1. Three serial sessions finish on a1, a2 and a3.
     let mut assigned = Vec::new();
     for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
         clock.advance_ms(1_000);
@@ -1401,7 +1539,6 @@ pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
         assert!(node.sessions.is_empty());
     }
 
-    // 2. s1 returns to its home.
     clock.advance_ms(1_000);
     let s1_turn2 = eng
         .acquire(req("r_s1_t2", "p_idle", "claude-sonnet-4-6", "s1"))
@@ -1414,7 +1551,6 @@ pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
     });
     release_ok(&eng, &s1_turn2.lease_id);
 
-    // 3. New sessions use the free seats of tier 10, never tier 7.
     let mut held = Vec::new();
     for sid in ["s4", "s5"] {
         clock.advance_ms(1_000);
@@ -1430,7 +1566,6 @@ pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
         held[1].selected_node.node_key
     );
 
-    // 4. An old session whose home is busy borrows another account and keeps its pin.
     let (sid, home) = assigned
         .iter()
         .find(|(_, nk)| *nk == held[0].selected_node.node_key)
@@ -1457,11 +1592,6 @@ pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
     release_ok(&eng, &back.lease_id);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Quota headroom tie-break (strategy-first: headroom never preempts Balanced/CacheFirst SWRR,
-// Fill sub_weight packing, CacheFirst L2/idle-first, or Ordered member_order; it breaks
-// equal-load ties inside each `(restricted_band, member_role, weight_tier)` group).
-// ---------------------------------------------------------------------------------------------
 fn quota_telemetry(node_key: &str, pct_5h: f32) -> NodeTelemetryUpdate {
     NodeTelemetryUpdate {
         node_key: CompactString::from(node_key),
@@ -1509,7 +1639,6 @@ pub(super) async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_
         ],
         ..Default::default()
     });
-    // n4 has the most headroom (0% used) but sits in restricted_band 1 after a soft 429 sink.
     let mut seed = req("hr_seed", "p_hr", "claude-sonnet-4", "s_hr_seed");
     seed.is_admin_diagnostic = true;
     seed.pin_node_key = Some(CompactString::const_new("claude_vm:n4"));
@@ -1523,9 +1652,6 @@ pub(super) async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_
     );
     clock.advance_ms(2_000);
 
-    // (a) With equal load (0), the first pick breaks ties via `quota_headroom_bps DESC` (`n1`,
-    //     even though its member_order is 3), and subsequent sequential new sessions still rotate
-    //     across n1 -> n2 -> n3 via Balanced SWRR despite the 50% headroom gap.
     let mut picks = Vec::new();
     for i in 0..6 {
         let r = eng
@@ -1558,7 +1684,6 @@ pub(super) async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_
         "first pick must break equal-load tie by headroom and SWRR must keep rotating across 40%+ quota differences"
     );
 
-    // (b) Even a tiny 1 bps headroom difference never pins concurrent sessions on one node.
     let eng_1bps = boot_pool(
         EngineOptions::default(),
         PoolConfig {
@@ -1592,8 +1717,6 @@ pub(super) async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_
     release_ok(&eng_1bps, &held_1.lease_id);
     release_ok(&eng_1bps, &held_2.lease_id);
 
-    // (c) Inside restricted_band 1 (soft quota warning >= 85%): load precedes headroom, and
-    //     equal load breaks ties via `quota_headroom_bps DESC` (`q1` 86% beats `q2` 90%).
     let eng_b1 = boot_pool(
         EngineOptions::default(),
         PoolConfig {
@@ -1652,7 +1775,6 @@ pub(super) async fn headroom_never_crosses_weight_tier() {
             quota_telemetry("claude_vm:lo", 0.0),
         ],
     );
-    // Tier 9 with 16% headroom beats tier 8 with 100% headroom until tier 9 is full.
     let a = eng
         .acquire(req("tier_1", "p_hr_tier", "claude-sonnet-4", "s_tier_1"))
         .await
@@ -1702,7 +1824,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
         )
     };
 
-    // Fill packs higher `sub_weight` (`fa`, weight 20) first even though `fb` has more headroom.
     let eng = two_node_pool(
         "p_fill",
         IntraTierStrategy::Fill,
@@ -1716,7 +1837,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
     assert_eq!(r.selected_node.node_key, "claude_vm:fa");
     release_ok(&eng, &r.lease_id);
 
-    // Fill with equal `sub_weight` and equal load breaks ties via `quota_headroom_bps DESC` (`fd`).
     let eng_fill_tie = two_node_pool(
         "p_fill_tie",
         IntraTierStrategy::Fill,
@@ -1735,7 +1855,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
     assert_eq!(r.selected_node.node_key, "claude_vm:fd");
     release_ok(&eng_fill_tie, &r.lease_id);
 
-    // Ordered preserves `member_order ASC` (`oa`) even though `ob` has more headroom.
     let eng = two_node_pool(
         "p_ord",
         IntraTierStrategy::Ordered,
@@ -1749,9 +1868,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
     assert_eq!(r.selected_node.node_key, "claude_vm:oa");
     release_ok(&eng, &r.lease_id);
 
-    // CacheFirst idle-first (`occ_a < occ_b`): occupies `cb` first (both idle, `cb` wins on
-    // headroom 10% < 60%); then an unbound new session picks the still-unoccupied `ca` despite
-    // `cb` keeping much higher headroom!
     let eng = two_node_pool(
         "p_cf",
         IntraTierStrategy::CacheFirst,
@@ -1774,7 +1890,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
     assert_eq!(r.selected_node.node_key, "claude_vm:ca");
     release_ok(&eng, &r.lease_id);
 
-    // CacheFirst with equal occupancy & equal load breaks ties on headroom first (`ea` then SWRR `eb`).
     let eng_cf_swrr = two_node_pool(
         "p_cf_swrr",
         IntraTierStrategy::CacheFirst,
@@ -1794,7 +1909,6 @@ pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_orde
     assert_eq!(r2.selected_node.node_key, "claude_vm:eb");
     release_ok(&eng_cf_swrr, &r2.lease_id);
 
-    // CacheFirst L2 machine home stays sticky across headroom drops.
     let eng = two_node_pool(
         "p_home",
         IntraTierStrategy::CacheFirst,
@@ -1947,8 +2061,6 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
         ..Default::default()
     });
 
-    // At BAN_T0: codex `c1` (88% >= limit_5h 80%) is quota-gated while `c2` wins;
-    // claude `a1` (88% >= 85% soft warning) is in restricted_band 1 (`sub_bucket == 1`) while `a2` wins.
     let rc0 = eng.acquire(codex_req("cf_0", "s_cf_0")).await.unwrap();
     assert_eq!(rc0.selected_node.node_key, "codex_vm:c2");
     release_ok(&eng, &rc0.lease_id);
@@ -1968,8 +2080,6 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
     );
     release_ok(&eng, &ra0.lease_id);
 
-    // Advance past the 5h reset WITHOUT sending telemetry: both `AtomicNodeFast::snapshot_metrics_fast`
-    // and slow-path snapshots must decay 5h usage to 0.0% while retaining 25% 7d (headroom 7500 > 5000).
     clock.advance_ms(6_000);
     let rc1 = eng.acquire(codex_req("cf_1", "s_cf_1")).await.unwrap();
     assert_eq!(rc1.selected_node.node_key, "codex_vm:c1");
@@ -1999,9 +2109,6 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
     release_ok(&eng, &ra1.lease_id);
 }
 
-/// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses
-/// (`max_subagents_per_session = 0` is only checked when reserving), plus one Tier-5 node that
-/// takes the subagent request.
 async fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
     let mut nodes = Vec::new();
     let mut members = Vec::new();
@@ -2040,24 +2147,28 @@ fn subagent_req(rid: &str) -> AcquireRequest {
     r
 }
 
-pub(super) async fn selection_probe_budget_caps_at_64() {
-    assert_eq!(scheduler_core::engine::SELECTION_PROBE_LIMIT, 64);
-
-    // 63 refusing nodes + the Tier-5 node = 64 distinct probes: still inside the budget, even
-    // though the LRU-evict pass re-probes all 63 (re-probes do not consume budget).
-    let eng = probe_budget_engine(63).await;
-    let ok = eng.acquire(subagent_req("b63")).await.unwrap();
-    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
-    release_ok(&eng, &ok.lease_id);
-
-    // 64 refusing nodes spend the whole budget: the 65th candidate is "no candidate this
-    // round", so the request exhausts instead of probing further.
-    let eng = probe_budget_engine(64).await;
-    match eng.acquire(subagent_req("b64")).await {
-        Err(ScheduleError::PoolExhausted { .. }) => {}
-        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+pub(super) async fn selection_probe_budget_covers_each_distinct_candidate() {
+    let mut exhausted = Vec::new();
+    for size in [64, 65, 512, 1000] {
+        let eng = probe_budget_engine(size - 1).await;
+        let request = subagent_req("tail");
+        let start = std::time::Instant::now();
+        let result = eng.acquire(request).await;
+        eprintln!("size={size} acquire={:?}", start.elapsed());
+        match result {
+            Ok(ok) => {
+                assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+                assert_eq!(ok.explain.probe_budget_used as usize, size);
+                release_ok(&eng, &ok.lease_id);
+            }
+            Err(ScheduleError::PoolExhausted { explain, .. }) => {
+                exhausted.push((size, explain.probe_budget_used));
+            }
+            Err(e) => panic!("unexpected selection error: {e:?}"),
+        }
     }
-    // Same pool without the refusing nodes in the way: the Tier-5 node is reservable.
+    assert!(exhausted.is_empty(), "missed available tail: {exhausted:?}");
+    let eng = probe_budget_engine(64).await;
     let mut direct = subagent_req("b64-direct");
     direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
     let ok = eng.acquire(direct).await.unwrap();
@@ -2065,8 +2176,6 @@ pub(super) async fn selection_probe_budget_caps_at_64() {
     release_ok(&eng, &ok.lease_id);
 }
 
-/// R9: `probe_budget_used` counts the distinct nodes probed by the decision (R8), on success and
-/// on exhaustion alike, and in the read-only dry-run.
 pub(super) async fn explain_reports_probe_budget_used() {
     let eng = probe_budget_engine(63).await;
     let ok = eng.acquire(subagent_req("u63")).await.unwrap();
@@ -2077,7 +2186,11 @@ pub(super) async fn explain_reports_probe_budget_used() {
     assert_eq!(dry.explain.probe_budget_used, 64);
 
     let eng = probe_budget_engine(64).await;
-    match eng.acquire(subagent_req("u64")).await {
+    let mut denied = subagent_req("u64");
+    denied.api_key_scope.allowed_node_keys = (0..64)
+        .map(|i| format!("claude_vm:deny{i:02}").into())
+        .collect();
+    match eng.acquire(denied).await {
         Err(ScheduleError::PoolExhausted { explain, .. }) => {
             assert_eq!(explain.probe_budget_used, 64)
         }
@@ -2090,9 +2203,6 @@ pub(super) async fn explain_reports_probe_budget_used() {
     release_ok(&eng, &ok.lease_id);
 }
 
-/// Regression: hot-adding a fresh Claude account into a Balanced pool where existing accounts
-/// already hold idle sticky seats and negative sticky-compensated SWRR credits must not funnel
-/// consecutive fresh sessions onto the newcomer.
 pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats()
  {
     let clock = Arc::new(scheduler_core::clock::ManualClock::new(10_000_000));
@@ -2133,8 +2243,6 @@ pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_
         ..Default::default()
     });
 
-    // Establish sticky sessions on both existing accounts and run several sticky turns so both
-    // accumulate idle occupied_seats (> 0) and negative SWRR credits via sticky compensation.
     let s1 = eng
         .acquire(req("init-1", "p_hot_add", "claude-sonnet-4", "sess-old-1"))
         .await
@@ -2170,7 +2278,6 @@ pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_
         release_ok(&eng, &r2.lease_id);
     }
 
-    // Hot-add fresh account `a3` (0 occupied_seats, no SWRR history).
     let sync = eng.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: ConfigSnapshot {
@@ -2186,7 +2293,6 @@ pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_
     });
     assert!(sync.applied);
 
-    // Dispatch 9 brand-new sessions sequentially (in_flight == 0 between requests).
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut picks = Vec::new();
     for i in 0..9 {
@@ -2205,8 +2311,6 @@ pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_
         release_ok(&eng, &r.lease_id);
     }
 
-    // Newcomer `a3` must NOT monopolize the opening burst, and all 3 equal-weight peers must
-    // receive an even 3/3/3 share of fresh sessions.
     assert!(
         !(picks[0] == "claude_vm:a3" && picks[1] == "claude_vm:a3"),
         "fresh account should not receive back-to-back opening picks: {picks:?}"

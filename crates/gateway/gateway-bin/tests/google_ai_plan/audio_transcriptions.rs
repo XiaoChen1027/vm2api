@@ -43,7 +43,6 @@ fn media_gateway(tag: &str, protocol: Value) -> MediaGateway {
     let log_sink = Arc::new(TestLogSink::default());
     let engine = bootstrap_gemini_engine(&["env-audio", "env-spare"]);
 
-    // CRAGGemini mock: records each envelope; `reply` picks the model output.
     let sock = dir.join("media.sock");
     let health = Bytes::from(json!({"protocol_capabilities":protocol}).to_string());
     let listener = UnixListener::bind(&sock).unwrap();
@@ -282,6 +281,74 @@ async fn native_office_worker_gate_is_explicit_and_non_retryable() {
 }
 
 #[tokio::test]
+async fn native_heic_requires_worker_and_runtime_support_before_dispatch() {
+    for (tag, caps, supported) in [
+        ("old", json!({"native_office_documents_v1":true}), false),
+        (
+            "cli",
+            json!({"native_heic_images_v1":true,"native_heic_images_runtime_ready":false}),
+            false,
+        ),
+        (
+            "off",
+            json!({"native_heic_images_v1":false,"native_heic_images_runtime_ready":true}),
+            false,
+        ),
+        (
+            "new",
+            json!({"native_heic_images_v1":true,"native_heic_images_runtime_ready":true}),
+            true,
+        ),
+    ] {
+        let mock = media_gateway(tag, caps);
+        *mock.reply.lock().unwrap() = r#"[{"text":"image received"}]"#.to_owned();
+        let embedded = format!("AAAAGGZ0eXBoZWlj{}", "A".repeat(8192));
+        for (mime, data, in_text) in [
+            ("image/heic", "AAAAGGZ0eXBoZWljAAAAAAAAAAAA", false),
+            ("image/heif", "AAAAGGZ0eXBtaWYxAAAAAAAAAAAA", false),
+            ("image/heic", embedded.as_str(), true),
+        ] {
+            let image = json!({"mimeType":mime,"data":data});
+            let part = if in_text {
+                json!({"text":format!("data:{mime};base64,{data}")})
+            } else {
+                json!({"inlineData":image})
+            };
+            let body = json!({"contents":[{"role":"user","parts":[{"text":"describe"},part]}]});
+            let request = Request::post("/v1beta/models/gemini-3.8-flash:generateContent")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = mock.app.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let mut captured = mock.captured.lock().unwrap();
+            if !supported {
+                assert_eq!(parts.status, StatusCode::BAD_REQUEST, "{tag} {text}");
+                assert_eq!(parts.headers["x-should-retry"], "false");
+                assert!(text.contains("unsupported_media_type") && text.contains("native_heic"));
+                assert!(captured.is_empty());
+                continue;
+            }
+            assert_eq!(parts.status, StatusCode::OK, "{text}");
+            assert!(text.contains("image received"));
+            assert_eq!(captured.len(), 1);
+            let sent = captured.pop().unwrap();
+            assert!(
+                sent["body"]["contents"][0]["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["inlineData"] == image)
+            );
+        }
+        std::fs::remove_dir_all(mock.dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_pdf_worker_gate_bytes_and_usage() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
@@ -476,8 +543,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     let json_of = |s: &str| serde_json::from_str::<Value>(s).unwrap();
     let wav_fields = [("model", "whisper-1"), ("language", "en")];
 
-    // 1. No API key -> OpenAI-shaped 401 before the upload is inspected (a bogus file would
-    //    otherwise be a 400); nothing reaches upstream.
     let (st, _, body) = post(
         app.clone(),
         None,
@@ -489,7 +554,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert!(json_of(&body)["error"]["type"].is_string());
     assert!(captured.lock().unwrap().is_empty());
 
-    // 2. whisper-1 -> Gemini Flash with the audio as inlineData; thought parts are dropped.
     *reply.lock().unwrap() =
         r#"[{"thought":true,"text":"Listening"},{"text":"Hello from the meeting."}]"#.to_owned();
     let (st, ct, body) = post(
@@ -508,7 +572,7 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         let caps = captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
         let env = caps[0].to_string();
-        assert!(env.contains("gemini-3.8-flash"), "{env}");
+        assert!(env.contains("gemini-3-flash"), "{env}");
         assert!(env.contains("audio/wav"), "{env}");
         assert!(env.contains(&gateway_bin::encode_base64_std(&wav[..300])[..200]));
     }
@@ -520,7 +584,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         assert_eq!(row.status, Some(200));
     }
 
-    // 3. Alias path + srt: one cue spanning the exact WAV length (1 s).
     let (st, ct, body) = post(
         app.clone(),
         Some("sk-user-all"),
@@ -539,7 +602,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         "1\n00:00:00,000 --> 00:00:01,000\nHello from the meeting.\n\n"
     );
 
-    // 4. A renamed non-audio payload is refused before dispatch.
     let before = captured.lock().unwrap().len();
     let (st, _, body) = post(
         app.clone(),
@@ -552,7 +614,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "invalid_audio_file");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 5. Key scope: a key limited to another model cannot reach the transcription model.
     let (st, _, body) = post(
         app.clone(),
         Some("sk-user-hydrogen-only"),
@@ -564,7 +625,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "model_not_allowed");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 6. A short "please provide the audio" reply is a refusal, not a transcript.
     *reply.lock().unwrap() =
         r#"[{"text":"Please provide the audio file you would like me to transcribe."}]"#.to_owned();
     let (st, _, body) = post(

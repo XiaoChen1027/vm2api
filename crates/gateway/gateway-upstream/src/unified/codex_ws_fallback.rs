@@ -1,38 +1,32 @@
-//! Codex WebSocket failures before the first output: one HTTP resend per request, plus a short
-//! per-slot WebSocket cooldown. All state is in memory and starts empty after a restart.
-
 use super::{
     AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HashMap, HeaderMap, Instant,
-    NodeKey, StatusCode, Value, response_stream, stream_tasks,
+    NodeKey, PendingAttemptFailure, StatusCode, UnifiedRawStream, Value, response_stream,
+    stream_tasks,
 };
 use crate::codex_degraded::{CodexTransportKind, extract_codex_header_signals};
+use crate::codex_uds::{CodexBodyStream, CodexCancelOutcome, ResolvedCodexTarget};
 use crate::codex_ws::CodexSessionTransportRecovery;
-use crate::error::{GatewayError, UpstreamTransportKind};
+use crate::error::UpstreamTransportKind;
 use gateway_ir::PlatformPassthrough;
 use gateway_platform::codex_oauth::CodexKernelOptions;
 
-/// Less time than this before the request deadline is not worth a second upstream turn.
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
-/// Lets the kernel drop the cancelled turn, so its `request_id` can be registered again.
 const KERNEL_RELEASE_WAIT: Duration = Duration::from_millis(250);
 
-/// Request-wide HTTP fallback state, shared by every attempt.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct CodexHttpFallback {
-    /// The single HTTP resend was used. Every later complete attempt stays on HTTP.
     used: bool,
-    /// The current attempt preferred WebSocket and can be resent in full over HTTP.
     available: bool,
-    /// Nodes whose stall this request already counted, with the cooldown that count gave.
+    pub(super) kernel_turn: Option<ResolvedCodexTarget>,
     counted_stalls: HashMap<NodeKey, u64>,
 }
 
 impl CodexHttpFallback {
     pub(super) fn begin_attempt(&mut self) {
         self.available = false;
+        self.kernel_turn = None;
     }
 
-    /// Pick the transport for this attempt. Incomplete requests keep the configured one.
     pub(super) fn apply(
         &mut self,
         options: Option<&mut CodexKernelOptions>,
@@ -55,8 +49,7 @@ impl CodexHttpFallback {
         }
     }
 
-    /// Count a stall once per request and node: the HTTP resend of a stalled turn stalls again on
-    /// the same account, and one long silent request must not look like two.
+    /// Count stalls once per `(request, node)` so an HTTP resend stalling again does not double-count.
     pub(super) fn count_stall(&mut self, node_key: &NodeKey, now_ms: u64) -> u64 {
         *self
             .counted_stalls
@@ -66,13 +59,10 @@ impl CodexHttpFallback {
             })
     }
 
-    /// Whether a dispatch timeout of this attempt points at the upstream WebSocket. The kernel
-    /// answers only after the first upstream event; failing to reach the kernel is not its fault.
-    pub(super) fn is_ws_dispatch_timeout(&self, err: &GatewayError) -> bool {
-        self.available && err.is_timeout() && !err.to_string().contains("connect codex UDS")
+    pub(super) fn is_ws_dispatch_timeout(&self, err: &crate::error::GatewayError) -> bool {
+        self.available && self.kernel_turn.is_some() && err.is_timeout()
     }
 
-    /// Claim the resend. `false` when it was used, does not apply, or there is no time left.
     pub(super) fn claim(&mut self, deadline: Instant) -> bool {
         if self.used
             || !self.available
@@ -86,8 +76,14 @@ impl CodexHttpFallback {
     }
 }
 
-/// Whether the outbound body can run without upstream WebSocket state. `previous_response_id`
-/// turns that were not expanded and `generate: false` warmups cannot.
+impl PendingAttemptFailure {
+    pub(super) fn with_unconfirmed_codex_cancel(mut self) -> Self {
+        self.canonical.code = "codex_submission_uncertain".into();
+        self.canonical.message = "请求可能已经在上游运行，无法确认已停止，请手动重试。".to_owned();
+        self.with_retry_veto(true)
+    }
+}
+
 pub(super) fn is_complete_request(
     passthrough: &PlatformPassthrough,
     raw_body: Option<&serde_json::Map<String, Value>>,
@@ -120,13 +116,12 @@ pub(super) fn slot_ws_cooling_at(
     recovery.uses_http_at(&slot_key(slot_id), true, now)
 }
 
-/// Start the slot's cooldown (`WEBSOCKET_COOLDOWN`). A running one is not extended.
 pub(super) fn cool_slot_ws_at(
     recovery: &CodexSessionTransportRecovery,
     slot_id: &str,
     now: Instant,
 ) {
-    // Drops a finished cooldown first; the recorder would otherwise keep its old start time.
+    // Expire any finished cooldown first; otherwise the recorder keeps its old start time.
     let _ = slot_ws_cooling_at(recovery, slot_id, now);
     recovery.record_websocket_failure_at(&slot_key(slot_id), 0, None, now);
 }
@@ -135,8 +130,7 @@ pub(super) fn sent_over_ws(headers: &HeaderMap) -> bool {
     extract_codex_header_signals(headers).transport == CodexTransportKind::WebSocket
 }
 
-/// The kernel's own 502 for a WebSocket that broke or went idle before the first event. The same
-/// code covers HTTP failures and cancelled turns, so the timing header must say WebSocket.
+/// Kernel 502 also covers HTTP failures and cancels; verify the timing header says WebSocket.
 pub(super) fn is_ws_transport_failure(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
     if status != StatusCode::BAD_GATEWAY || !sent_over_ws(headers) {
         return false;
@@ -157,8 +151,6 @@ pub(super) enum ZeroOutputFailure {
 }
 
 impl FailoverRunner {
-    /// Count the stall and cool the slot's WebSocket. `None` when output had started or the body
-    /// did not fail in transport.
     pub(super) fn note_codex_zero_output_failure(
         &self,
         fallback: &mut CodexHttpFallback,
@@ -188,16 +180,44 @@ impl FailoverRunner {
         self.codex_client().direct_ws_http().recovery()
     }
 
-    /// Free the failed turn's `request_id` in the kernel. The kernel refuses a second turn with
-    /// an ID that is still running, even for another slot of the same shared kernel.
     pub(super) async fn release_codex_kernel_turn(
         &self,
+        fallback: &CodexHttpFallback,
         vm: Option<&gateway_store::VmRuntimeRecord>,
         request_id: &str,
-    ) {
-        if let Some(vm) = vm {
-            self.codex_client().cancel_request(vm, request_id).await;
-            tokio::time::sleep(KERNEL_RELEASE_WAIT).await;
+        response: Option<(&AnyUpstreamDecoder, &mut UnifiedRawStream)>,
+    ) -> bool {
+        let Some(target) = fallback.kernel_turn.as_ref() else {
+            return true;
+        };
+        if let Some((decoder, stream)) = response {
+            if matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.received_terminal_event()) {
+                return true;
+            }
+            *stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(None));
+        }
+        let outcome = match vm {
+            Some(vm) => {
+                self.codex_client()
+                    .cancel_request_at(vm, target, request_id)
+                    .await
+            }
+            None => CodexCancelOutcome::NotAttempted,
+        };
+        match outcome {
+            CodexCancelOutcome::AlreadyEnded => true,
+            CodexCancelOutcome::Cancelled => {
+                tokio::time::sleep(KERNEL_RELEASE_WAIT).await;
+                true
+            }
+            CodexCancelOutcome::NotAttempted | CodexCancelOutcome::Unconfirmed => {
+                tracing::warn!(
+                    request_id,
+                    ?outcome,
+                    "codex cancel unconfirmed; stopping failover"
+                );
+                false
+            }
         }
     }
 }
@@ -231,7 +251,6 @@ mod tests {
         assert_eq!(pick(true, "vm-b", before), "prefer_websocket");
         let after = t0 + WEBSOCKET_COOLDOWN;
         assert_eq!(pick(true, "vm-a", after), "prefer_websocket");
-        // A failure after expiry starts a full new cooldown.
         cool_slot_ws_at(&recovery, "vm-a", after);
         assert_eq!(pick(true, "vm-a", after + Duration::from_secs(1)), "http");
     }

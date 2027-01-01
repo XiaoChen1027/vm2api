@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { VIEW_TITLES } from '@/config/nav'
+import { VIEW_TITLES, hasPanelView } from '@/config/nav'
 import type { VmRoutingConfig } from '@/types/panel-routing'
 import type { StatusTone } from '@/types/status'
 import { ChevronRight } from 'lucide-react'
@@ -35,8 +35,10 @@ import { SaveBar } from '@/features/settings/save-bar'
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_LOCALES,
   VM_REGIONS,
+  computerOsLabel,
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
@@ -58,13 +60,7 @@ import {
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { ComputerDatabaseManager } from './computer-database-manager'
 import { CustomSpecManager } from './custom-spec-manager'
-
-/*
-THESIS: 规格 is the factory sheet every new slot is stamped from; the guest's own view of its hardware proves it.
-OWN-WORLD: Graphite Operate console. Teal only on the save action. StatusMark is the only health language.
-FIRST VIEWPORT: form groups left in decision order; right rail = host KVM state + the DMI readout the guest will see.
-ANTI-PATTERN: settings soup in one card, decorative chips, hero metrics.
-*/
+import { SpecImportChoices } from './spec-import-choices'
 
 type Draft = Record<string, unknown>
 
@@ -109,7 +105,6 @@ function Group({
   title: string
   desc?: ReactNode
   summary: ReactNode
-  /** 这一组有校验错误时展开，避免错误藏在收起的配置里。 */
   forceOpen?: boolean
   children: ReactNode
 }) {
@@ -158,7 +153,6 @@ function FieldError({ id, text }: { id?: string; text?: string }) {
   )
 }
 
-/** 宿主 KVM 的一句话状态：create-options 的探测是按已保存配置跑的。 */
 function hostTone(
   kvm: { ok: boolean; accel: 'kvm' | 'tcg' | null } | undefined
 ): StatusTone {
@@ -169,7 +163,6 @@ function hostTone(
   return { key: 'kvm', text: '不可用', cls: 'bad' }
 }
 
-/** 新建与导入页打开时默认预选的槽位项预览。 */
 function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
   const rows: [string, string][] = [
     ['平台', cfg.default_platform === 'openai' ? 'GPT (Codex)' : 'Claude'],
@@ -195,6 +188,14 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
         ? `宿主机免镜像（容器回退：${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel}）`
         : kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel,
     ],
+    ...(cfg.default_platform === 'anthropic'
+      ? [
+          ['目标环境', computerOsLabel(cfg.default_computer_os)] as [
+            string,
+            string,
+          ],
+        ]
+      : []),
     ['区域', regionLabel(cfg.default_region)],
     ['语言', localeLabel(cfg.default_locale)],
   ]
@@ -210,7 +211,6 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
   )
 }
 
-/** 客户机里 dmidecode / ip link 会读到的值。每槽随机的部分如实标出。 */
 function GuestReadout({ cfg }: { cfg: VmRoutingConfig }) {
   const rows: [string, string, boolean?][] = [
     ...SMBIOS_FIELDS.map(
@@ -253,7 +253,6 @@ function AdminDefaults() {
   const [draft, setDraft] = useState<Draft | null>(null)
   const hydrated = useRef(false)
 
-  // 首次拿到服务端值时落草稿；之后只在保存成功后重新对齐。
   useEffect(() => {
     if (hydrated.current || !routing.data) return
     hydrated.current = true
@@ -275,7 +274,6 @@ function AdminDefaults() {
       ? String(value.disk_gb)
       : String(cfg.disk_gb)
   const firstError = Object.values(errors)[0]
-  // 比较原始输入（MAC、磁盘可能处在非法的中间态），不比较归一后的值。
   const serverCfg = normalizeVmConfig(server)
   const dirty =
     draft !== null &&
@@ -491,6 +489,23 @@ function AdminDefaults() {
                   <FieldError text={errors.default_kernel} />
                 </div>
                 <div className='divide-y border-t pt-1'>
+                  <SettingRow
+                    label='目标计算机系统'
+                    desc='新建 Claude 槽位默认模拟的目标操作系统（Linux / macOS / Windows）。'
+                  >
+                    <div className='space-y-1'>
+                      <Segmented
+                        label='默认目标计算机系统'
+                        value={cfg.default_computer_os ?? 'linux'}
+                        onChange={(next) => set({ default_computer_os: next })}
+                        options={VM_COMPUTER_OS_OPTIONS.map(([id, label]) => ({
+                          value: id,
+                          label,
+                        }))}
+                      />
+                      <FieldError text={errors.default_computer_os} />
+                    </div>
+                  </SettingRow>
                   <SettingRow
                     label='区域'
                     desc='写进槽位的地区标签，不影响出口选择。'
@@ -780,10 +795,6 @@ function SpecSection({
   )
 }
 
-/**
- * 规格页（全部已登录成员可见）。管理员：全局默认（routing.vm）+ 共享自定义规格 + 共享真机数据库；
- * 非管理员（user / super）：只有两个共享区，不请求管理员专属的 /api/panel/routing。
- */
 export function SpecsPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
@@ -803,6 +814,9 @@ export function SpecsPage() {
         skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
       >
         <div className='space-y-8'>
+          {me.data && hasPanelView(me.data.views, 'import') ? (
+            <SpecImportChoices />
+          ) : null}
           {isAdmin ? <AdminDefaults /> : null}
           <SpecSection
             title='自定义规格（全员共享）'
@@ -812,7 +826,7 @@ export function SpecsPage() {
           </SpecSection>
           <SpecSection
             title='共享真机数据库'
-            desc='系统唯一的一份真机库，按 macOS / PC 分类保存脱敏后的模板，所有成员共同维护。'
+            desc='系统唯一的一份真机库，按 Linux / macOS / Windows 分类保存脱敏后的模板，所有成员共同维护。'
           >
             <ComputerDatabaseManager />
           </SpecSection>

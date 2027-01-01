@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
+  createLoginUrlPublisher,
+  GEMINI_AUTH_LINK_TIMEOUT_MS,
+  geminiAuthWaitMessage,
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginTerminalInput,
   loginAuthCode,
   loginAuthUrl,
+  loginTerminalRows,
   parseTerminalFrame,
   reconnectTerminalSocket,
   terminalPastePlan,
@@ -16,6 +20,24 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('shows a recovery action when a connected Gemini login never emits a link', () => {
+    expect(GEMINI_AUTH_LINK_TIMEOUT_MS).toBe(30_000)
+    expect(geminiAuthWaitMessage(false, false)).toContain('正在连接')
+    expect(geminiAuthWaitMessage(false, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(false, true)).toContain('重启终端')
+    expect(geminiAuthWaitMessage(true, false)).toContain('正在等待')
+    expect(geminiAuthWaitMessage(true, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(true, true)).toContain('重启终端')
+  })
+
+  it('keeps enough PTY rows for the official login pager on small screens', () => {
+    expect(loginTerminalRows(9, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(30, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(200, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(9, true, 'claude')).toBe(9)
+    expect(loginTerminalRows(9, false, 'gemini')).toBe(9)
+  })
+
   it('submits a pasted login code and Enter as one terminal input frame', () => {
     expect(loginTerminalInput('code\r\n')).toBe('code\r')
   })
@@ -159,7 +181,6 @@ describe('login terminal shortcuts', () => {
     expect(loginAuthUrl(stTerminated)).toBe(fullWithHint)
     expect(captureLoginAuthUrl('', stTerminated).url).toBe(fullWithHint)
 
-    // Non-auth OSC-8 links fall back to ANSI-stripped plain text.
     const fallbackText =
       `\x1b]8;;https://docs.anthropic.com\x07docs\x1b]8;;\x07 ` +
       `\x1b[94m${url.replace('&state=', '&\x1b[39m\r\n\x1b[94mstate=')}\x1b[39m\r\n`
@@ -167,7 +188,6 @@ describe('login terminal shortcuts', () => {
   })
 
   it('rejects truncated short tokens, disallowed origins/paths, and malformed URLs without throwing', () => {
-    // 26-char truncated visible line from 60-col wrap and 43-char boundary (needs >= 44)
     expect(
       loginAuthUrl(
         'https://claude.ai/oauth/authorize?I3LzGmeKD8DuhU5fq-rWsF04-s'
@@ -176,17 +196,14 @@ describe('login terminal shortcuts', () => {
     expect(
       loginAuthUrl(`https://claude.ai/oauth/authorize?${'a'.repeat(43)}`)
     ).toBe('')
-    // Bare token with invalid character
     expect(
       loginAuthUrl(`https://claude.ai/oauth/authorize?z-${'a'.repeat(42)}~`)
     ).toBe('')
-    // First query param has '=' and no state
     expect(
       loginAuthUrl(
         'https://claude.ai/oauth/authorize?foo=bar&z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
       )
     ).toBe('')
-    // Disallowed host / path / port / userinfo (single-rule violations)
     expect(
       loginAuthUrl(
         'https://evil.claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
@@ -212,7 +229,6 @@ describe('login terminal shortcuts', () => {
         '\x1b]8;;https://user@claude.ai/oauth/authorize?state=abc\x07click\x1b]8;;\x07'
       )
     ).toBe('')
-    // Malformed URLs must return '' without throwing
     expect(() =>
       loginAuthUrl(
         '\x1b]8;;https://claude.ai:99999/oauth/authorize?state=abc\x07\x1b]8;;https://[::1/oauth/authorize?state=abc\x07'
@@ -368,7 +384,6 @@ describe('login terminal shortcuts', () => {
         'gemini'
       )
     ).toBe('')
-    // Accidentally pasting the Google authorize URL instead of the callback URL must be rejected.
     expect(loginAuthCode(gUrl, 'gemini')).toBe('')
     expect(loginAuthCode('bad code with spaces', 'gemini')).toBe('')
     expect(
@@ -392,6 +407,58 @@ describe('login terminal shortcuts', () => {
       t: 'login',
       result: { environment: { id: 'gemini-1', auth_state: 'authorized' } },
     })
+  })
+
+  it.each([66, 27])(
+    'keeps a Gemini callback draft when an 80-column terminal repaints at %i columns',
+    (cols) => {
+      const full =
+        'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge=sample&state=sample-end'
+      let draft = ''
+      const onUrl = vi.fn(() => {
+        draft = ''
+      })
+      const publish = createLoginUrlPublisher('gemini', onUrl)
+      let tail = ''
+      const receive = (chunk: string) => {
+        const result = captureLoginAuthUrl(tail, chunk, 'gemini')
+        tail = result.pending
+        publish(result.url)
+      }
+      receive(`\x1b]8;;${full}\x07Open\x1b]8;;\x07`)
+      draft = 'https://antigravity.google/oauth-callback?code=sample-pending'
+      receive(`\x1b[2J\x1b[H${' '.repeat(cols * 200)}\x1b[H`)
+      receive(`${full.slice(0, -5)}\r\n${full.slice(-5)}\r\n`)
+      receive(`\x1b]8;;${full}\x07Open\x1b]8;;\x07`)
+      expect(onUrl.mock.calls).toEqual([[full]])
+      expect(draft).toBe(
+        'https://antigravity.google/oauth-callback?code=sample-pending'
+      )
+      const next = full.replace('sample-end', 'another-attempt')
+      receive(`\x1b]8;;${next}\x07`)
+      expect(onUrl).toHaveBeenLastCalledWith(next)
+      expect(draft).toBe('')
+    }
+  )
+
+  it('extracts Gemini OAuth URLs from the v2 endpoint across frames and OSC-8', () => {
+    const geminiV2Url =
+      'https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=test-state&code_challenge=test-challenge'
+    const cut = geminiV2Url.indexOf('&response_type=')
+    const first = captureLoginAuthUrl('', geminiV2Url.slice(0, cut), 'gemini')
+    expect(first.url).toBe('')
+    const second = captureLoginAuthUrl(
+      first.pending,
+      geminiV2Url.slice(cut),
+      'gemini'
+    )
+    expect(second.url).toBe('')
+    expect(captureLoginAuthUrl(second.pending, '\r\n', 'gemini').url).toBe(
+      geminiV2Url
+    )
+    expect(loginAuthUrl(`\x1b]8;;${geminiV2Url}\x07`, true, 'gemini')).toBe(
+      geminiV2Url
+    )
   })
 
   it('waits for close event or bounded timeout before reconnecting an open/connecting WebSocket', () => {
@@ -430,7 +497,6 @@ describe('login terminal shortcuts', () => {
         }
       }
 
-      // 1. OPEN socket waits for close event before advancing session
       const openWs = createMockSocket(1)
       let beforeCount = 0
       let reconnectCount = 0
@@ -452,7 +518,6 @@ describe('login terminal shortcuts', () => {
       expect(reconnectCount).toBe(1)
       expect(openWs.listenerCount).toBe(0)
 
-      // 2. CONNECTING socket waits for close and falls back to 1500ms timeout if close never arrives
       const connectingWs = createMockSocket(0)
       let timeoutReconnects = 0
       reconnectTerminalSocket({
@@ -470,7 +535,6 @@ describe('login terminal shortcuts', () => {
       connectingWs.emitClose()
       expect(timeoutReconnects).toBe(1)
 
-      // 3. Unmount / cancel aborts pending reconnect without incrementing session
       const unmountingWs = createMockSocket(1)
       let unmountedReconnects = 0
       let mounted = true
@@ -488,7 +552,6 @@ describe('login terminal shortcuts', () => {
       expect(unmountedReconnects).toBe(0)
       expect(unmountingWs.listenerCount).toBe(0)
 
-      // 4. Null or CLOSED socket reconnects immediately without calling close()
       let immediateCount = 0
       reconnectTerminalSocket({
         socket: null,

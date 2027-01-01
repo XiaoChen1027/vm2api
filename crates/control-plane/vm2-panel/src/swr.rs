@@ -1,11 +1,3 @@
-//! In-process stand-in for Node's `DashboardCache` (cache/dashboard-cache.mjs + cache-client.mjs):
-//! SWR read-through (`getOrSetSWRWithMeta`) and the bounded snapshot cache (`getOrLoadSnapshot`),
-//! with per-key single-flight, plus `sendCachedJson` (http/respond.mjs:157) and Node's ETag
-//! (`computeEtag` = first 32 hex of sha256(`stableStringify(value)`)).
-//!
-//! vm2d is a single process, so there is no Redis tier; entries live in one map keyed by
-//! `namespace:stableStringify(params)`.
-
 use crate::handlers::RequestMeta;
 use crate::response::json;
 use async_trait::async_trait;
@@ -51,15 +43,11 @@ pub fn spawn_blocking_load<T: Send + 'static>(
     }
 }
 
-/// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
-/// injected by the host runtime so `GET /api/panel/database/metrics` reports real Redis L2 state
-/// (`mode`, `l2_redis`, optional `l2_redis_state`, `dual_redis`, and ping latency).
 #[async_trait]
 pub trait CacheMetricsProvider: Send + Sync {
     async fn metrics(&self, panel_metrics: &Value) -> Value;
 }
 
-/// `stableStringify(value)` (cache-client.mjs:44).
 pub fn stable_stringify(v: &Value) -> String {
     let mut out = String::new();
     write_stable(v, &mut out);
@@ -106,7 +94,6 @@ fn write_stable(v: &Value, out: &mut String) {
     }
 }
 
-/// `computeEtag(value)`.
 pub fn compute_etag(v: &Value) -> String {
     let raw = match v {
         Value::String(s) => s.clone(),
@@ -116,7 +103,6 @@ pub fn compute_etag(v: &Value) -> String {
     format!("\"{}\"", &hex::encode(digest)[..32])
 }
 
-/// `matchesEtag(ifNoneMatch, etag)`.
 pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
     let raw = vm2_store::jscompat_local::js_trim(if_none_match);
     if raw.is_empty() || etag.is_empty() {
@@ -137,7 +123,6 @@ pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
     raw.split(',').any(|c| norm(c) == target)
 }
 
-/// A cached value with its ETag and cache status (`{ value, etag, cacheStatus }`).
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub value: Arc<Value>,
@@ -169,17 +154,35 @@ struct Counters {
 #[derive(Default)]
 struct Inner {
     map: HashMap<String, Stored>,
-    /// Key -> unique monotonic refresh_id of the currently running background refresh.
     refreshing: HashMap<String, u64>,
+    /// Bumped by [`PanelCache::clear`]; one namespace's invalidations are counted apart, so
+    /// dropping `panel` never discards a slow load of another namespace still in flight.
     generation: u64,
-    /// Per-key monotonic epoch bumped on `bypass` (`refresh=1`) so an older background refresh
-    /// or older miss cannot overwrite a forced refresh.
+    ns_generations: HashMap<String, u64>,
+    /// Bumped on `bypass` so an older background refresh or miss cannot overwrite a forced refresh.
     key_epochs: HashMap<String, u64>,
-    /// Monotonic counter for unique background refresh IDs and per-key bypass epochs.
     next_seq: u64,
 }
 
-/// SWR + snapshot cache.
+fn ns_prefixes(ns: &str) -> (String, String) {
+    (format!("{ns}:"), format!("snap:{ns}:"))
+}
+
+impl Inner {
+    /// Changes whenever something that covers `key` is invalidated.
+    fn generation_of(&self, key: &str) -> (u64, u64) {
+        let ns = self
+            .ns_generations
+            .iter()
+            .filter(|(ns, _)| {
+                let (plain, snapshot) = ns_prefixes(ns);
+                key.starts_with(&plain) || key.starts_with(&snapshot)
+            })
+            .fold(0u64, |sum, (_, n)| sum.wrapping_add(*n));
+        (self.generation, ns)
+    }
+}
+
 pub struct PanelCache {
     counters: Counters,
     inner: Mutex<Inner>,
@@ -201,13 +204,10 @@ impl PanelCache {
         }
     }
 
-    /// Attach a live external cache metrics provider (e.g. `gateway-store` L1 + dual-Redis L2).
     pub fn set_metrics_provider(&self, provider: Arc<dyn CacheMetricsProvider>) {
         *self.metrics_provider.write() = Some(provider);
     }
 
-    /// Live cache metrics snapshot: merges the injected external [`CacheMetricsProvider`] when
-    /// attached, otherwise falls back to the in-process SWR L1 snapshot.
     pub async fn metrics_async(&self) -> Value {
         let base = self.metrics();
         let provider = self.metrics_provider.read().clone();
@@ -221,7 +221,6 @@ impl PanelCache {
         format!("{ns}:{}", stable_stringify(params))
     }
 
-    /// `cache.stats()` shape (`MultiTierCacheMetrics`): one in-process tier, no Redis.
     pub fn metrics(&self) -> Value {
         use std::sync::atomic::Ordering::Relaxed;
         let c = &self.counters;
@@ -252,13 +251,10 @@ impl PanelCache {
     }
 
     #[cfg(test)]
-    /// Background stale-while-revalidate refreshes still running (tests wait for 0 instead of
-    /// sleeping; a refresh that lands late would be stamped with a later clock).
     pub fn refreshing_count(&self) -> usize {
         self.inner.lock().refreshing.len()
     }
 
-    /// Drop everything (`invalidateAllCaches`).
     pub fn clear(&self) {
         self.counters
             .invalidations
@@ -270,19 +266,18 @@ impl PanelCache {
         g.generation = g.generation.wrapping_add(1);
     }
 
-    /// Drop one namespace (`invalidateNamespaces([ns])`).
     pub fn invalidate_namespace(&self, ns: &str) {
         self.counters
             .invalidations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let prefix = format!("{ns}:");
-        let snapshot_prefix = format!("snap:{prefix}");
+        let (prefix, snapshot_prefix) = ns_prefixes(ns);
         let keep = |key: &str| !key.starts_with(&prefix) && !key.starts_with(&snapshot_prefix);
         let mut g = self.inner.lock();
         g.map.retain(|k, _| keep(k));
         g.refreshing.retain(|k, _| keep(k));
         g.key_epochs.retain(|k, _| keep(k));
-        g.generation = g.generation.wrapping_add(1);
+        let n = g.ns_generations.entry(ns.to_owned()).or_default();
+        *n = n.wrapping_add(1);
     }
 
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -299,12 +294,12 @@ impl PanelCache {
         value: Arc<Value>,
         etag: String,
         ttl_ms: i64,
-        generation: u64,
+        generation: (u64, u64),
         key_epoch: u64,
     ) {
         let now = (self.clock)();
         let mut g = self.inner.lock();
-        if g.generation != generation {
+        if g.generation_of(key) != generation {
             return;
         }
         if g.key_epochs.get(key).copied().unwrap_or(0) != key_epoch {
@@ -353,7 +348,7 @@ impl PanelCache {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (generation, key_epoch) = {
             let mut g = self.inner.lock();
-            let generation = g.generation;
+            let generation = g.generation_of(key);
             let key_epoch = if bypass {
                 g.next_seq = g.next_seq.wrapping_add(1).max(1);
                 let seq = g.next_seq;
@@ -370,8 +365,7 @@ impl PanelCache {
             };
             (generation, key_epoch)
         };
-        // Poll foreground loads in the caller's admission scope. Any detached child must
-        // inherit it through spawn_load or spawn_blocking_load, just like an SWR refresh.
+        // Detached children must inherit admission via `spawn_load` or `spawn_blocking_load`.
         let value = Arc::new(loader().await?);
         let etag = compute_etag(&value);
         self.store(
@@ -389,7 +383,6 @@ impl PanelCache {
         })
     }
 
-    /// `getOrSetSWRWithMeta(ns, params, loader, { freshTtlMs, ttlMs, bypass })`.
     pub async fn swr(
         self: &Arc<Self>,
         ns: &str,
@@ -411,7 +404,7 @@ impl PanelCache {
         let lock = self.key_lock(&key);
         let _guard = lock.lock().await;
         if let Some(mut hit) = self.peek(&key, fresh, hard, &loader) {
-            // Coalesced behind another loader: Node reports `hit` for the waiter.
+            // Coalesced behind another loader: report `hit` for the waiter.
             self.counters
                 .coalesced
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -421,7 +414,6 @@ impl PanelCache {
         self.load(&key, &loader, hard, false).await
     }
 
-    /// Fresh → hit; stale (within hard TTL) → stale + one background refresh.
     fn peek(self: &Arc<Self>, key: &str, fresh: i64, hard: i64, loader: &Loader) -> Option<Entry> {
         let now = (self.clock)();
         let mut g = self.inner.lock();
@@ -455,7 +447,7 @@ impl PanelCache {
             self.counters
                 .refreshes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let generation = g.generation;
+            let generation = g.generation_of(key);
             let key_epoch = g.key_epochs.get(key).copied().unwrap_or(0);
             g.next_seq = g.next_seq.wrapping_add(1).max(1);
             let refresh_id = g.next_seq;
@@ -478,7 +470,6 @@ impl PanelCache {
         Some(entry)
     }
 
-    /// `getOrLoadSnapshot(ns, params, loader, { ttlMs, bypass })`.
     pub async fn snapshot(
         self: &Arc<Self>,
         ns: &str,
@@ -545,7 +536,56 @@ async fn p1_snapshot_coalesces_and_invalidates_only_its_namespace() {
     assert_eq!(*read("panel").await.unwrap().value, 2);
 }
 
-/// `sendCachedJson(req, res, status, payload, { etag, cacheStatus })`.
+#[cfg(test)]
+#[tokio::test]
+async fn a_load_in_flight_is_only_discarded_by_its_own_namespace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache = Arc::new(PanelCache::new(Arc::new(|| 42)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    // Invalidates `ns` while the value is being computed.
+    let loads = |ns: Option<&'static str>| -> Loader {
+        let (cache, calls) = (cache.clone(), calls.clone());
+        Arc::new(move || {
+            let (cache, count) = (cache.clone(), calls.fetch_add(1, Ordering::SeqCst));
+            Box::pin(async move {
+                match ns {
+                    Some("*") => cache.clear(),
+                    Some(ns) => cache.invalidate_namespace(ns),
+                    None => {}
+                }
+                Ok(Value::from(count))
+            })
+        })
+    };
+    for (ns, kept) in [
+        ("panel", true),
+        ("billing", true),
+        ("billing-stats", false),
+        ("*", false),
+    ] {
+        cache.clear();
+        for snapshot in [false, true] {
+            let read = |loader: Loader| {
+                let cache = cache.clone();
+                async move {
+                    let read = if snapshot {
+                        let key = "billing-stats";
+                        cache.snapshot(key, &Value::Null, loader, 1000, false).await
+                    } else {
+                        cache
+                            .swr("billing-stats", &Value::Null, loader, 1000, 1000, false)
+                            .await
+                    };
+                    read.unwrap().value
+                }
+            };
+            let first = read(loads(Some(ns))).await;
+            let second = read(loads(None)).await;
+            assert_eq!(first == second, kept, "{ns} snapshot={snapshot}");
+        }
+    }
+}
+
 pub fn send_cached_json(
     meta: &RequestMeta,
     status: StatusCode,

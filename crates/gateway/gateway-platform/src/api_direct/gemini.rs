@@ -1,5 +1,3 @@
-//! Gemini API-Direct generation builder (`GeminiApiDirectBuilder`, `GeminiApiDirectPayload`).
-
 use super::{SKIP_GEMINI_THOUGHT_SIG, resolve_api_direct_model};
 use crate::{BuildError, OutboundRequest, PlatformBuilder};
 use compact_str::CompactString;
@@ -11,10 +9,6 @@ use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-
-// ============================================================================
-// 4. Gemini API-Direct (`GeminiApiDirectBuilder`)
-// ============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,8 +62,6 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
             ));
         }
 
-        // 1) Original `systemInstruction` preserved 100% byte-transparently without billing strip
-        //    or CRAGGemini WAF/mode fields (#68 #4 / #75 #2)!
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
         for dir in draft.directives() {
@@ -86,15 +78,10 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
         }
         let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
-        // 2) `contents[]` (strictly alternating `"user"` / `"model"`, `thought: true` placed first
-        //    on `"model"` turns, `functionResponse` reverse-mapped to non-empty `"name"` and
-        //    JSON-object `"response"` per `#22` Iron Rule 5)
         let contents = build_gemini_direct_contents(draft, ctx, &mid_turn_dirs);
 
-        // 3) Standard `tools` & `toolConfig`
         let (tools, tool_config) = build_gemini_direct_tools_and_config(draft);
 
-        // 4) Standard `generationConfig` & `safetySettings` (zero CRAGGemini private keys!)
         let generation_config =
             build_gemini_direct_generation_config(draft, &bare_model, implied_effort.as_deref());
         let safety_settings = draft.passthrough().gemini_safety_settings.clone();
@@ -460,7 +447,7 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
                 "text": data,
             });
         }
-        // Multi-tenant LFI guard: a local file URI is never forwarded as a `fileUri`.
+        // Multi-tenant LFI guard: never forward a local file URI as `fileUri`.
         MediaSource::Url { url: uri } | MediaSource::FileId { file_id: uri }
             if gateway_ir::is_local_file_reference(uri) =>
         {
@@ -584,6 +571,7 @@ fn build_gemini_direct_tools_and_config(
         fn_decls.push(Value::Object(decl));
     }
 
+    crate::gemini_native::retain_allowed_functions(draft, &mut fn_decls, None);
     let mut tools_arr: Vec<Value> = Vec::new();
     if !fn_decls.is_empty() {
         tools_arr.push(json!({ "functionDeclarations": fn_decls }));
@@ -606,24 +594,15 @@ fn build_gemini_direct_tools_and_config(
                 }
             })),
             ToolChoice::Allowed { submode, tools } => {
-                let mode = if submode.eq_ignore_ascii_case("any")
-                    || submode.eq_ignore_ascii_case("required")
-                {
-                    "ANY"
-                } else {
-                    "AUTO"
-                };
-                let allowed: Vec<&str> = tools
+                let allowed = tools
                     .iter()
                     .map(|n| draft.id_map.to_upstream_tool_name(n.trim()))
                     .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
                     .collect();
-                Some(json!({
-                    "functionCallingConfig": {
-                        "mode": mode,
-                        "allowedFunctionNames": allowed,
-                    }
-                }))
+                Some(crate::gemini_native::allowed_function_config(
+                    submode, allowed,
+                ))
             }
         }
     } else {
@@ -665,6 +644,7 @@ fn build_gemini_direct_generation_config(
     if let Some(seed) = params.seed {
         cfg.insert("seed".to_owned(), json!(seed));
     }
+    crate::gemini_native::apply_gemini_penalties(&mut cfg, params);
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         cfg.insert(
             "imageConfig".to_owned(),
@@ -688,7 +668,10 @@ fn build_gemini_direct_generation_config(
                 .and_then(|js| js.get("schema"))
                 .or_else(|| rf.get("schema"))
             {
-                cfg.insert("responseJsonSchema".to_owned(), schema.clone());
+                cfg.insert(
+                    "responseJsonSchema".to_owned(),
+                    gateway_proto::wire::gemini::lower_openapi_schema_types(schema),
+                );
             }
         } else if let Some(enum_values) = crate::enum_response_format_values(rf) {
             cfg.insert(
@@ -709,7 +692,13 @@ fn build_gemini_direct_generation_config(
         if let Some(think_cfg) =
             build_gemini_direct_thinking_config(draft, bare_model, implied_effort)
         {
-            cfg.insert("thinkingConfig".to_owned(), think_cfg);
+            cfg.insert(
+                "thinkingConfig".to_owned(),
+                crate::gemini_native::apply_gemini_thinking_minimum(
+                    &bare_model.to_ascii_lowercase(),
+                    think_cfg,
+                ),
+            );
         }
     }
 

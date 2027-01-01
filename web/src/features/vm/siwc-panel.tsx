@@ -11,6 +11,7 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -69,6 +70,7 @@ function LinkCountdown({ expiresAt }: { expiresAt: number }) {
 export function SiwcPanel({
   vm,
   onCommitted,
+  canToggle = false,
 }: {
   vm: Vm
   onCommitted?: (
@@ -76,6 +78,7 @@ export function SiwcPanel({
     vmId: string,
     what: string
   ) => void | Promise<void>
+  canToggle?: boolean
 }) {
   const qc = useQueryClient()
   const terms = useSiwcTerms()
@@ -108,7 +111,7 @@ export function SiwcPanel({
   const generate = useMutation({
     meta: { vmWrite: true },
     mutationFn: (step: SiwcLink['step']) =>
-      generateSiwcLink(vm.id, agentName, step),
+      generateSiwcLink(vm.id, agentName, step, vm.proxy_id || vm.proxy?.id),
     onSuccess: (next) => {
       setLink(next)
       setCallback('')
@@ -127,7 +130,9 @@ export function SiwcPanel({
         return
       }
       await invalidate()
-      toast.success('SIWC 已授权，请继续 Codex OAuth')
+      toast.success(
+        vm.use_siwc ? '已重新授权 SIWC' : 'SIWC 已授权，可继续 Codex OAuth'
+      )
     },
     onError: onSiwcError,
   })
@@ -140,12 +145,32 @@ export function SiwcPanel({
         body: '{}',
       }),
     onSuccess: () =>
-      toast.success(vm.use_siwc && reauth ? '已刷新 Codex OAuth' : '已刷新凭证'),
+      toast.success(
+        vm.use_siwc && reauth ? '已刷新 Codex OAuth' : '已刷新凭证'
+      ),
     onError: (error: Error) => toast.error(error.message),
     onSettled: invalidate,
   })
 
-  const busy = generate.isPending || exchange.isPending || refresh.isPending
+  const admission = useMutation({
+    meta: { vmWrite: true },
+    mutationFn: (enabled: boolean) =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/siwc/enabled`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: async () => {
+      await invalidate()
+      toast.success('已更新 SIWC 推理号池开关')
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  const busy =
+    generate.isPending ||
+    exchange.isPending ||
+    refresh.isPending ||
+    admission.isPending
   const siwc = vm.siwc
   const reauth = siwc?.refresh_error === 'reauth_required'
   const termsUsable = Boolean(terms.query.data?.usable)
@@ -213,8 +238,8 @@ export function SiwcPanel({
       <SiwcTermsGate compact>
         <div className='space-y-3'>
           <p className='text-xs text-muted-foreground'>
-            第 1 步，使用 ChatGPT 账号授权 SIWC。第 2 步，使用同一账号完成 Codex
-            OAuth 后即可参与调度。
+            先用 ChatGPT 账号授权 SIWC，再用同一账号完成 Codex
+            OAuth。双授权完成后会自动打开本槽的 SIWC 推理开关。
           </p>
           <div className='space-y-1'>
             <Label htmlFor='siwc-agent-name'>应用名</Label>
@@ -266,13 +291,28 @@ export function SiwcPanel({
         </dl>
         {vm.use_siwc ? (
           <p className='text-xs text-muted-foreground'>
-            Codex 客户端和额度查询使用 Codex OAuth，其他兼容请求使用 SIWC。
+            {siwc.enabled
+              ? 'SIWC 已加入推理号池，按请求能力选择通道。'
+              : 'SIWC 未加入推理号池，仍可使用 Codex OAuth。'}
           </p>
-        ) : (
-          <p className='text-xs text-muted-foreground'>
-            SIWC 已保存，请使用同一账号继续完成 Codex OAuth。
-          </p>
-        )}
+        ) : null}
+        {canToggle ? (
+          <div className='flex items-center justify-between gap-3 rounded-md bg-muted/30 px-2.5 py-2'>
+            <div className='space-y-0.5'>
+              <Label htmlFor='siwc-enabled'>加入 SIWC 推理号池</Label>
+              <p className='text-xs text-muted-foreground'>
+                关闭只停用 SIWC 推理，槽位上的普通 Codex 凭证仍可继续使用。
+              </p>
+            </div>
+            <Switch
+              id='siwc-enabled'
+              checked={siwc.enabled === true}
+              disabled={busy}
+              onCheckedChange={(next) => admission.mutate(next)}
+              aria-label='加入 SIWC 推理号池'
+            />
+          </div>
+        ) : null}
         {siwc.refresh_error === 'unavailable' ? (
           <p className='text-xs text-[color:var(--status-caution)]'>
             上次刷新没有成功，凭证已保留，可稍后重试。
@@ -309,13 +349,14 @@ export function SiwcPanel({
           设置里操作，清除凭证会同时移除本槽的两套凭证。
         </p>
       </div>
-      {showReauthTerms || termsUsable ? (
+      {!vm.use_siwc || showReauthTerms || termsUsable ? (
         <SiwcTermsGate compact>
           {linkSection}
           {siwc && !reauth && !link ? (
             <div className='space-y-2'>
               <p className='text-xs text-muted-foreground'>
-                第 2 步，请用上面的同一账号完成 Codex OAuth。
+                请使用同一账号完成 Codex OAuth，成功后会自动开启本槽的 SIWC
+                推理。
               </p>
               <Button
                 size='sm'

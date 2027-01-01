@@ -1,12 +1,8 @@
-//! A ChatGPT sign-in stays pending until Codex OAuth completes on the same slot.
-
 use crate::jscompat_local::json::{JsObject, JsValue};
 use std::path::Path;
 
-/// `vms/<id>/siwc-credentials.json` (0600): the only place SIWC tokens are stored.
 pub const CREDENTIAL_FILE: &str = "siwc-credentials.json";
 
-/// The record carries SIWC sign-in metadata (`codex.siwc`, never a token).
 pub fn is_siwc_slot(vm: &JsObject) -> bool {
     matches!(
         vm.get("codex").and_then(|c| c.get("siwc")),
@@ -14,12 +10,16 @@ pub fn is_siwc_slot(vm: &JsObject) -> bool {
     )
 }
 
-pub fn pending_codex(vm: &JsObject) -> bool {
-    is_siwc_slot(vm)
-        && vm.get("codex").and_then(|cx| cx.get("use_siwc")) != Some(&JsValue::Bool(true))
+pub fn is_enabled(vm: &JsObject) -> bool {
+    let Some(codex) = vm.get("codex") else {
+        return false;
+    };
+    let Some(JsValue::Object(siwc)) = codex.get("siwc") else {
+        return false;
+    };
+    siwc.get("enabled").or_else(|| codex.get("use_siwc")) == Some(&JsValue::Bool(true))
 }
 
-/// The slot holds a SIWC account: metadata, or a credential file whose metadata write was lost.
 pub fn holds_credential(slot_dir: &Path, vm: &JsObject) -> bool {
     is_siwc_slot(vm) || slot_dir.join(CREDENTIAL_FILE).symlink_metadata().is_ok()
 }
@@ -56,14 +56,18 @@ mod tests {
         })
     }
 
+    fn enabled_metadata() -> Value {
+        let mut value = metadata();
+        value["enabled"] = json!(true);
+        value
+    }
+
     fn reason(vm: &JsObject) -> Option<&str> {
         vm.get("unschedulable")?.get("reason")?.as_str()
     }
 
-    /// Restart, recover, exit change, kernel switch and watchdog all lift their marker through
-    /// `apply_clear_unschedulable`; the panel switch goes through `apply_schedule_off`.
     #[test]
-    fn a_siwc_slot_stays_unschedulable_whatever_marker_is_lifted() {
+    fn a_siwc_slot_can_lift_an_old_unschedulable_marker() {
         for by in [
             "operator",
             "recover_ok",
@@ -75,10 +79,9 @@ mod tests {
                 let mut vm = slot(metadata());
                 apply_unschedulable(&mut vm, marker, None, NOW).unwrap();
                 apply_clear_unschedulable(&mut vm, by, NOW).unwrap();
-                assert_eq!(reason(&vm), Some("no_credential"), "{by} lifts {marker}");
-                assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(false)));
+                assert_eq!(reason(&vm), None, "{by} lifts {marker}");
+                assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(true)));
 
-                // The same call on a slot without the sign-in does lift the marker.
                 let mut plain = slot(Value::Null);
                 apply_unschedulable(&mut plain, marker, None, NOW).unwrap();
                 apply_clear_unschedulable(&mut plain, by, NOW).unwrap();
@@ -88,14 +91,15 @@ mod tests {
     }
 
     #[test]
-    fn the_schedule_switch_cannot_enable_a_siwc_slot() {
+    fn the_schedule_switch_can_enable_a_siwc_slot() {
         let mut vm = slot(metadata());
         apply_unschedulable(&mut vm, "no_credential", None, NOW).unwrap();
-        for off in [true, false] {
-            apply_schedule_off(&mut vm, off, None, NOW, false);
-            assert_eq!(reason(&vm), Some("no_credential"));
-            assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(false)));
-        }
+        apply_schedule_off(&mut vm, true, None, NOW, false);
+        assert_eq!(reason(&vm), Some("no_credential"));
+        assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(false)));
+        apply_schedule_off(&mut vm, false, None, NOW, false);
+        assert_eq!(reason(&vm), None);
+        assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(true)));
     }
 
     #[test]
@@ -108,7 +112,6 @@ mod tests {
         assert_eq!(stored["codex"]["has_refresh"], json!(false));
         assert_eq!(stored["codex"]["siwc"], metadata());
 
-        // The reason tokens are kept out of the metadata: one nested token key flips the flags.
         let mut leaky = metadata();
         leaky["refresh_token"] = json!("rt");
         let row = crate::pg_mirror::safe_vm_row(&slot(leaky), None, "", None);
@@ -127,5 +130,16 @@ mod tests {
         std::fs::write(dir.join(CREDENTIAL_FILE), "{}").unwrap();
         assert!(holds_credential(&dir, &empty));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicitly_enabled_siwc_slot_can_be_enabled_by_the_schedule_switch() {
+        let mut vm = slot(enabled_metadata());
+        apply_unschedulable(&mut vm, "no_credential", None, NOW).unwrap();
+
+        apply_schedule_off(&mut vm, false, None, NOW, false);
+
+        assert_eq!(reason(&vm), None);
+        assert_eq!(vm.get("schedulable"), Some(&JsValue::Bool(true)));
     }
 }

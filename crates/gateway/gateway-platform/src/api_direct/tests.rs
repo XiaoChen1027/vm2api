@@ -7,6 +7,68 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_builders_translate_effort_parallelism_search_and_schema() {
+    use crate::codex_oauth::CodexOAuthBuilder;
+    use gateway_proto::wire::{
+        InboundParser, anthropic::AnthropicWireParser, openai_chat::OpenAiChatWireParser,
+    };
+    let raw = json!({"model":"gpt-5.4","max_tokens":128,"messages":[{"role":"user","content":"test"}],
+       "tools":[{"name":"ping","input_schema":{"type":"object"}},{"type":"web_search_20260209","name":"web_search"}],
+       "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+       "output_config":{"effort":"max","format":{"type":"json_schema","schema":{"type":"object"}}}});
+    let req = AnthropicWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    for (wire, mode) in [
+        (
+            WireProtocol::OpenAiChat,
+            OpenAiDirectWireMode::ChatCompletions,
+        ),
+        (
+            WireProtocol::OpenAiResponses,
+            OpenAiDirectWireMode::Responses,
+        ),
+    ] {
+        let out = OpenAiApiDirectBuilder::new(mode)
+            .fill(
+                &draft,
+                &SlotContext::new(TargetChannel::ApiDirect(wire), "test"),
+            )
+            .unwrap();
+        let val = serde_json::to_value(out.payload).unwrap();
+        if wire == WireProtocol::OpenAiChat {
+            assert!(val["reasoning_effort"] == "xhigh" && val["parallel_tool_calls"] == false);
+        } else {
+            assert!(
+                val["reasoning"]["effort"] == "xhigh"
+                    && val["text"]["format"]["name"] == "response"
+            );
+        }
+    }
+    let ctx = SlotContext::new(TargetChannel::CodexOAuth, "test");
+    let out = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(
+        val["text"]["format"]["name"] == "response"
+            && val["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "web_search")
+    );
+    let raw = json!({"model":"gpt-5","reasoning_effort":"minimal","messages":[{"role":"user","content":"test"}]});
+    let req = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let val = &out.transport_envelope.unwrap()["body"];
+    assert!(val["reasoning"]["effort"] == "minimal");
+}
+
+#[test]
 fn openai_api_direct_chat_preserves_wire_specific_fields() {
     use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
 
@@ -39,7 +101,6 @@ fn openai_api_direct_chat_preserves_wire_specific_fields() {
 
 #[test]
 fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_preserves_sampling() {
-    // Case A: User turn with ONLY `ToolResult` -> emits `role:"tool"` ONLY, ZERO trailing empty `role:"user"`!
     let mut req_tool_only =
         NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "gpt-4.1", false));
     req_tool_only
@@ -104,7 +165,6 @@ fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_pres
     );
 
     let msgs_only = raw_only["messages"].as_array().unwrap();
-    // [0] system, [1] user("Run ls"), [2] assistant(tool_calls), [3] tool(tool_call_id, content) — NO [4] empty user!
     assert_eq!(msgs_only.len(), 4);
     assert_eq!(msgs_only[0]["role"], "system");
     assert_eq!(msgs_only[3]["role"], "tool");
@@ -112,7 +172,6 @@ fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_pres
     assert_eq!(msgs_only[3]["content"], "Cargo.toml");
     assert!(msgs_only[3].get("name").is_none());
 
-    // Case B: User turn with BOTH `Text` ("before") and `ToolResult` -> `role:"tool"` FIRST, then `role:"user"`!
     let mut req_mixed =
         NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "gpt-4.1", true));
     req_mixed.items = vec![
@@ -265,8 +324,6 @@ fn openai_api_direct_responses_native_directives_stay_in_input() {
         }
     }
 
-    // Multiple consecutive leading `developer` messages without top-level `instructions`
-    // stay separate input items in wire order (`developer A`, `developer B`, `user C`).
     let multi_dev = json!({"model":"gpt-5.4","store":false,"input":[
         {"role":"developer","content":"A"},
         {"role":"developer","content":"B"},
@@ -421,8 +478,6 @@ fn openai_responses_fields_do_not_leak_when_a_shared_builder_emits_chat() {
 
 #[test]
 fn anthropic_and_gemini_api_direct_builders_preserve_custom_system_cap_cache_and_map_models() {
-    // 1) AnthropicApiDirectBuilder: custom system kept in top-level `system`, model_map applied,
-    //    cache_control capped at <= 4 without CC 2.1.337 templates or `<system-reminder>`.
     let mut anth_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiChat,
         "sonnet-alias",
@@ -459,14 +514,11 @@ fn anthropic_and_gemini_api_direct_builders_preserve_custom_system_cap_cache_and
         .filter(|b| b.get("cache_control").is_some())
         .count();
     assert_eq!(cache_count, 4);
-    // Trailing assistant from OpenAI Chat guarded against accidental Anthropic prefill:
     assert_eq!(
         anth_json["messages"].as_array().unwrap().last().unwrap()["role"],
         "user"
     );
 
-    // 2) GeminiApiDirectBuilder: preserves `systemInstruction`, wraps `functionResponse` object,
-    //    emits zero CRAGGemini internal fields.
     let mut gem_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "models/gemini-2.5-pro",
@@ -544,9 +596,6 @@ fn openai_chat_decoder_handles_fenced_think_tags_interleaved_tool_calls_and_cach
     let mut dec = OpenAiChatUpstreamEventDecoder::new();
     let mut events = Vec::new();
 
-    // Split `<think>` across chunks with an inline `</think>` and fenced ```</think>``` inside
-    // reasoning, followed by visible text, interleaved parallel tool_calls (0, 1, 0, 1), and
-    // inclusive cached prompt_tokens usage!
     let chunks = [
         json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "  <th"}}]}).to_string(),
         json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"content": "ink>Use `</think>` or\n```\n</think>\n```\ncarefully.</thi"}}]}).to_string(),
@@ -576,9 +625,6 @@ fn openai_chat_decoder_handles_fenced_think_tags_interleaved_tool_calls_and_cach
     }
     dec.finish(&mut events).unwrap();
 
-    // `FlatStreamEvent::Usage` MUST precede `FlatStreamEvent::Stop` so live downstream
-    // `ClientStreamEncoder`s (Anthropic / OpenAI Chat / Responses / Gemini) serialize final
-    // token counts into their terminal frames rather than dropping trailing usage after `Stop`.
     let usage_pos = events
         .iter()
         .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
@@ -627,7 +673,6 @@ fn openai_chat_decoder_handles_fenced_think_tags_interleaved_tool_calls_and_cach
     collector.extend_events(events);
     let collected = collector.finish().unwrap();
     assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
-    // Iron Rule 6: 1000 prompt_tokens - 600 cached_tokens = 400 uncached input_tokens
     assert_eq!(collected.usage.input_tokens, Some(400));
     assert_eq!(collected.usage.cache_read_input_tokens, Some(600));
     assert_eq!(collected.usage.output_tokens, Some(120));
@@ -734,7 +779,6 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
     req.after_parse();
     let shared = Arc::new(req);
 
-    // 1. Anthropic API-Direct: preserves text document (`type: "text"`) + Anthropic compaction opaque; drops foreign opaque.
     let ant_out = AnthropicApiDirectBuilder::new()
         .fill(
             &AttemptDraft::from_shared(Arc::clone(&shared)),
@@ -765,7 +809,6 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
             .any(|b| b.get("encrypted_content").is_some())
     );
 
-    // 2. OpenAI Chat API-Direct: converts `MediaSource::Text` to plain `text` part (never invalid base64 data URI).
     let chat_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
         .fill(
             &AttemptDraft::from_shared(Arc::clone(&shared)),
@@ -778,7 +821,6 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
         json!({ "type": "text", "text": "plain text doc body" })
     );
 
-    // 3. OpenAI Responses API-Direct: converts `MediaSource::Text` to `input_text` part.
     let resp_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
         .fill(
             &AttemptDraft::from_shared(Arc::clone(&shared)),
@@ -794,7 +836,6 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
         json!({ "type": "input_text", "text": "plain text doc body" })
     );
 
-    // 4. Gemini API-Direct: converts `MediaSource::Text` to `{"text": ...}` (never `inlineData`).
     let gem_out = GeminiApiDirectBuilder::new()
         .fill(
             &AttemptDraft::from_shared(Arc::clone(&shared)),
@@ -808,8 +849,6 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
     );
 }
 
-/// Gemini API-Direct from the real Gemini wire: audio/video MIME aliases normalize, Part-level
-/// `videoMetadata` / `mediaResolution` pass through, and a `file://` `fileData` never leaves.
 #[test]
 fn gemini_api_direct_forwards_audio_video_parts_and_rejects_local_file_uris() {
     use gateway_proto::wire::InboundParser;
@@ -958,7 +997,6 @@ fn anthropic_api_direct_replays_opaque_compaction_advisor_forwards_context_mgmt_
 
 #[test]
 fn openai_chat_decoder_preserves_same_chunk_and_no_done_relay_usage_without_masking_truncation() {
-    // 1. Relay omitting `[DONE]` after `finish_reason` + trailing usage chunk still emits `Usage -> Stop` in `finish()`.
     let mut dec = OpenAiChatUpstreamEventDecoder::new();
     let mut events = Vec::new();
     dec.decode_chunk(
@@ -979,7 +1017,6 @@ fn openai_chat_decoder_preserves_same_chunk_and_no_done_relay_usage_without_mask
         .expect("expected Stop event");
     assert!(usage_pos < stop_pos);
 
-    // 2. Truncated stream (neither `finish_reason` nor `[DONE]`) MUST NOT fabricate `Stop`.
     let mut trunc_dec = OpenAiChatUpstreamEventDecoder::new();
     let mut trunc_events = Vec::new();
     trunc_dec
@@ -1000,7 +1037,6 @@ fn openai_chat_decoder_preserves_same_chunk_and_no_done_relay_usage_without_mask
 
 #[test]
 fn anthropic_api_direct_preserves_valid_caller_betas_dedups_and_adds_1h_cache_beta() {
-    // 1. Caller betas preserved + deduplicated + invalid CR/LF token rejected + sticky rejected filtered + 1h cache beta added.
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1047,7 +1083,6 @@ fn anthropic_api_direct_preserves_valid_caller_betas_dedups_and_adds_1h_cache_be
     assert!(!tokens.contains(&"sticky-drop-beta"));
     assert!(!beta_hdr.contains('\r') && !beta_hdr.contains('\n'));
 
-    // 2. Without inbound betas, a 1h cache breakpoint on a message item still auto-adds `extended-cache-ttl-2025-04-11`.
     let mut msg_1h_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1072,7 +1107,6 @@ fn anthropic_api_direct_preserves_valid_caller_betas_dedups_and_adds_1h_cache_be
         .unwrap();
     assert_eq!(beta_1h, "extended-cache-ttl-2025-04-11");
 
-    // 3. Negative control: 5m cache breakpoint without caller betas does NOT emit extended-cache-ttl.
     let mut msg_5m_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1125,7 +1159,6 @@ fn anthropic_api_direct_strips_top_p_temperature_top_k_when_thinking_active() {
         assert!(body.get("top_k").is_none());
     }
 
-    // Negative control: disabled thinking retains caller temperature / top_p / top_k.
     let mut off_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1150,7 +1183,6 @@ fn anthropic_api_direct_strips_top_p_temperature_top_k_when_thinking_active() {
 
 #[test]
 fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_cap() {
-    // 1) Top-level 1h cache_control is preserved verbatim and triggers extended-cache-ttl beta.
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1185,7 +1217,6 @@ fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_ca
         "top-level 1h cache_control must enable extended-cache-ttl beta, got: {beta_1h}"
     );
 
-    // 2) Resolved 5m TTL (e.g. x-kin-cache-ttl: 5m or pinned 5m) caps top-level 1h -> 5m and omits 1h beta.
     let out_5m = AnthropicApiDirectBuilder::default()
         .with_cache_ttl(CacheTtl::FiveMin, true)
         .fill(&AttemptDraft::from_shared(Arc::new(req.clone())), &ctx)
@@ -1204,7 +1235,6 @@ fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_ca
         "5m-capped top-level cache_control must not attach extended-cache-ttl beta"
     );
 
-    // 3) Sticky-rejected extended-cache-ttl beta also caps 1h -> 5m.
     let mut rej_ctx = ctx.clone();
     rej_ctx
         .sticky_rejected_betas
@@ -1217,7 +1247,6 @@ fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_ca
         Some(json!({ "type": "ephemeral", "ttl": "5m" }))
     );
 
-    // 4) Monotonic TTL: 5m message block before top-level 1h downgrades top-level to 5m.
     let mut mono_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1239,7 +1268,6 @@ fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_ca
         Some(json!({ "type": "ephemeral", "ttl": "5m" }))
     );
 
-    // 5) 4-breakpoint budget: 4 block markers + 1 top-level drops top-level so total stays <= 4.
     let mut cap_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1266,7 +1294,6 @@ fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_ca
 
 #[test]
 fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures_on_switch() {
-    // 1) GeminiApiDirectBuilder on switch / post-switch session_purified
     let mut gem_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,
         "gemini-2.5-pro",
@@ -1351,7 +1378,6 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
         "GeminiApiDirectBuilder must preserve verified same-endpoint thoughtSignature: {gem_json}"
     );
 
-    // 2) AnthropicApiDirectBuilder on switch / post-switch session_purified
     let mut ant_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1427,8 +1453,6 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
         "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
     );
 
-    // 2b) On an explicit slot_switched turn, `preserve_thinking_signatures == false` strips even
-    //     same-account signatures, while `preserve_thinking_signatures == true` keeps them.
     let mut ant_owned_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1489,8 +1513,6 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
         "slot_switched with preserve_thinking_signatures=true must preserve signature: {sw_keep_json}"
     );
 
-    // 2c) Even with `preserve_thinking_signatures == true`, blocks explicitly owned by a foreign
-    //     account must be rejected while unknown-owner and same-account blocks survive.
     let mut foreign_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1594,7 +1616,6 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
 fn gemini_api_direct_falls_back_to_semantic_auto_and_strips_raw_invalid_thinking_config() {
     let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem-1");
 
-    // 1) Missing thinking config on Gemini 3 -> MEDIUM; Gemini 2.5 -> 8192
     let mut req3 = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,
         "gemini-3-pro",
@@ -1625,7 +1646,6 @@ fn gemini_api_direct_falls_back_to_semantic_auto_and_strips_raw_invalid_thinking
         json!({ "includeThoughts": true, "thinkingBudget": 8192 })
     );
 
-    // 2) Raw invalid passthrough thinkingConfig + invalid paren suffix must be sanitized to semantic auto
     let mut req_bad = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,
         "gemini-3-pro(turbo)",
@@ -1655,7 +1675,6 @@ fn gemini_api_direct_falls_back_to_semantic_auto_and_strips_raw_invalid_thinking
         json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" })
     );
 
-    // 3) Explicit disable preserved and non-thinking model stripped
     let mut req_off = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,
         "gemini-3-pro",
@@ -1740,7 +1759,6 @@ fn gemini_api_direct_preserves_gemini4_xhigh_and_sanitizes_tool_schemas() {
     assert!(params.get("$schema").is_none());
     assert!(params.get("additionalProperties").is_none());
 
-    // gemini-helium and alias gemini-4-Helium canonicalize path and support MINIMAL + XHIGH
     for (raw_model, level, expected_level) in [
         ("gemini-4-Helium", "xhigh", "XHIGH"),
         ("gemini-Helium", "minimal", "MINIMAL"),
@@ -1776,7 +1794,6 @@ fn anthropic_api_direct_preserves_interleaved_thinking_tool_fields_and_open_loop
         "acct-anth-direct",
     );
 
-    // 1. Interleaved thinking + defer_loading + allowed_callers + disable_parallel_tool_use + loaded_tools + task_budget
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -1905,19 +1922,16 @@ fn anthropic_api_direct_preserves_interleaved_thinking_tool_fields_and_open_loop
     let oc = out.payload.output_config.as_ref().unwrap();
     assert_eq!(oc["task_budget"], json!({ "total": 20000 }));
     assert_eq!(oc["format"]["schema"]["additionalProperties"], false);
-    // Interleaved thinking order preserved: thinking -> tool_use -> thinking
     let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     assert_eq!(asst_blocks[0]["type"], "thinking");
     assert_eq!(asst_blocks[1]["type"], "tool_use");
     assert_eq!(asst_blocks[2]["type"], "thinking");
-    // ToolResult loaded_tools preserved as tool_reference
     let tr_content = out.payload.messages[2]["content"][0]["content"]
         .as_array()
         .unwrap();
     assert_eq!(tr_content[1]["type"], "tool_reference");
     assert_eq!(tr_content[1]["tool_name"], "lookup");
 
-    // 2. Open tool loop without signed thinking (e.g. Codex Turn 2) disables thinking instead of 400
     let mut req_unsigned = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "claude-sonnet-4-6",
@@ -2073,9 +2087,6 @@ fn anthropic_api_direct_serializes_inline_tool_ops_with_anthropic_wire_schema() 
 }
 #[test]
 fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice() {
-    // 1) Anthropic API Direct: forced tool_choice disables thinking, preserves tool_choice,
-    //    clamps temperature to [0, 1], preserves xhigh, emits json_object WITHOUT additionalProperties:false,
-    //    flattens root allOf tool schema, folds custom tool format grammar, auto-adds compact_20260112 edit!
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "claude-opus-5-5",
@@ -2179,7 +2190,6 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
             .any(|e| e["type"] == "compact_20260112")
     );
 
-    // 2) Irreducible multi-branch non-object root union returns Err (400)
     let mut bad_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-opus-5-5",
@@ -2198,7 +2208,6 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
             .is_err()
     );
 
-    // 3) Haiku 4.5 adaptive downgrade + display:updates beta gate + block_binding beta gate
     let mut haiku_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-haiku-4-5-20251001",
@@ -2224,7 +2233,6 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
     assert!(haiku_body["thinking"].get("display").is_none());
     assert_eq!(haiku_body["thinking"]["block_binding"], "strict");
 
-    // 4) OpenAI API Direct Responses NEVER emits service_tier: "fast"
     let mut oai_req =
         NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "gpt-5.4", false));
     oai_req.items.push(FlatItem::user_text(0, "hi"));
@@ -2242,6 +2250,105 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
     assert!(
         oai_body.get("service_tier").is_none(),
         "ApiDirect must NEVER emit service_tier: fast"
+    );
+}
+
+#[test]
+fn direct_chat_json_recovers_part_arrays_and_legacy_calls() {
+    for (msg, fr, expected_text, expected_calls, reason) in [
+        (
+            json!({"content":[{"type":"text","text":"one"},"two",{"type":"image","text":"hidden"}]}),
+            "stop",
+            "onetwo",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+        (
+            json!({"content":null,"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"id":"call_ok","function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "stop",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[],"function_call":{"name":"ping","arguments":"{\"x\":1}"}}),
+            "function_call",
+            "",
+            1,
+            FlatStopReason::ToolUse,
+        ),
+        (
+            json!({"tool_calls":[{"function":{"name":"ping","arguments":"{\"x\":1}"}}]}),
+            "length",
+            "",
+            1,
+            FlatStopReason::MaxTokens,
+        ),
+        (
+            json!({"content":"ok"}),
+            "stop",
+            "ok",
+            0,
+            FlatStopReason::EndTurn,
+        ),
+    ] {
+        let response = OpenAiChatUpstreamEventDecoder::new()
+            .decode_json(&json!({"choices":[{"message":msg,"finish_reason":fr}]}))
+            .unwrap();
+        let mut text = String::new();
+        let mut calls = 0;
+        for block in &response.blocks {
+            match block {
+                FlatBlock::Text { text: t, .. } => text.push_str(t),
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    assert!(!call_id.is_empty());
+                    assert_eq!(name, "ping");
+                    assert_eq!(args_json, "{\"x\":1}");
+                    calls += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(text, expected_text);
+        assert_eq!(calls, expected_calls);
+        assert_eq!(response.stop_reason, reason);
+    }
+}
+
+#[test]
+fn chat_tool_stop_matches_collected_result_before_rendering() {
+    let value = json!({"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"c","function":{"name":"ping","arguments":"{}"}}]}}]});
+    let mut events = Vec::new();
+    OpenAiChatUpstreamEventDecoder::new()
+        .decode_json_events(&value, &mut events)
+        .unwrap();
+    let response = OpenAiChatUpstreamEventDecoder::new()
+        .decode_json(&value)
+        .unwrap();
+    assert_eq!(response.stop_reason, FlatStopReason::ToolUse);
+    assert!(
+        matches!(
+            events.last(),
+            Some(FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                ..
+            })
+        ),
+        "raw={:?} collected={:?}",
+        events.last(),
+        response.stop_reason
     );
 }
 
@@ -2267,8 +2374,6 @@ fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
 
 #[test]
 fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
-    // Chat: thinking / text / tool calls use distinct indices; Gemini OpenAI-compat
-    // `extra_content.google.thought_signature` survives (mock signatures dropped).
     let mut chat = crate::AnyUpstreamDecoder::OpenAiChat(OpenAiChatUpstreamEventDecoder::default());
     let mut evs = Vec::new();
     chat.decode_json_events(
@@ -2314,8 +2419,6 @@ fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
     let collected = collector.finish().unwrap();
     assert_eq!(collected.blocks.len(), 4, "no index collisions");
 
-    // Anthropic: server-side blocks stay opaque, advisor `encrypted_content` is bound to the
-    // issuing account (#4337), and nested cache-creation usage is preserved.
     let enc = "enc_adv_platform_decode_json_0001";
     let mut anth = crate::AnyUpstreamDecoder::Anthropic(
         crate::cc_native::ClaudeUpstreamEventDecoder::with_account_id("acct-pl"),
@@ -2364,7 +2467,6 @@ fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
         )
     );
 
-    // Google Interactions: native `&Value` decode of a completed event (no re-parse).
     let mut gap = crate::AnyUpstreamDecoder::GoogleInteractions(Box::new(
         crate::google_interactions::GoogleInteractionsUpstreamEventDecoder::new("gemini-3-pro"),
     ));
@@ -2593,7 +2695,6 @@ fn gemini_direct_maps_responses_builtin_client_tools_and_filters_foreign_server_
     let out = GeminiApiDirectBuilder::new().fill(&draft, &ctx).unwrap();
 
     let tools = out.payload.tools.expect("tools");
-    // Must have ONLY functionDeclarations (code_interpreter & file_search must NOT leak raw).
     assert_eq!(tools.len(), 1);
     let decls = tools[0]["functionDeclarations"].as_array().unwrap();
     let names: Vec<&str> = decls.iter().filter_map(|d| d["name"].as_str()).collect();
@@ -2608,7 +2709,6 @@ fn gemini_direct_maps_responses_builtin_client_tools_and_filters_foreign_server_
 
 #[test]
 fn openai_chat_decode_json_extracts_cache_write_and_subtracts_disjoint_input() {
-    // 1. Nested `prompt_tokens_details.cache_write_tokens` + `cached_tokens`
     let mut dec1 = OpenAiChatUpstreamEventDecoder::default();
     let mut evs1 = Vec::new();
     dec1.decode_json_events(
@@ -2648,7 +2748,6 @@ fn openai_chat_decode_json_extracts_cache_write_and_subtracts_disjoint_input() {
     assert_eq!(u1.cache_creation_input_tokens, Some(300));
     assert_eq!(u1.reasoning_tokens, Some(12));
 
-    // 2. Nested `prompt_tokens_details.cache_creation_tokens`
     let mut dec2 = OpenAiChatUpstreamEventDecoder::default();
     let mut evs2 = Vec::new();
     dec2.decode_json_events(
@@ -2683,7 +2782,6 @@ fn openai_chat_decode_json_extracts_cache_write_and_subtracts_disjoint_input() {
     assert_eq!(u2.cache_read_input_tokens, None);
     assert_eq!(u2.cache_creation_input_tokens, Some(250));
 
-    // 3. Top-level `cache_creation_tokens` and `cache_write_tokens`
     let mut dec3 = OpenAiChatUpstreamEventDecoder::default();
     let mut evs3 = Vec::new();
     dec3.decode_json_events(
@@ -2724,8 +2822,6 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
     let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-1");
     let headers = HeaderMap::new();
 
-    // 1. Unmapped dotted Claude alias normalizes to canonical hyphenated ID;
-    //    `between_tools` strips `clear_thinking_20251015` while preserving `compact_20260112`.
     let raw = serde_json::to_vec(&json!({
         "model": "claude-opus-5.5",
         "max_tokens": 2048,
@@ -2767,7 +2863,6 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
         assert_eq!(out.payload.thinking, Some(json!({"type": "adaptive"})));
     }
 
-    // 2. Disabled thinking with only `clear_thinking_20251015` drops `context_management` entirely.
     let raw_dis = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5.5",
         "max_tokens": 2048,
@@ -2797,9 +2892,6 @@ fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_f
     ));
     req.params.thinking = ThinkingMode::Adaptive { display: None };
     req.items.push(FlatItem::user_text(0, "resume multi-model"));
-    // Opus 4.5 V0 (summarized), Sonnet 4.6 V1-16 (empty ""), Opus 4.7 V1-15 (None), Opus 5 V2 (None),
-    // plus an unsigned block, an empty-signature block, and an empty redacted_thinking block that
-    // must never be emitted on the wire by either AnthropicApiDirectBuilder or CcNativeBuilder.
     for (text, sig) in [
         (Some("v0 summary".to_owned()), Some("EvUBGgyfeWS8IC1G_V0")),
         (Some(String::new()), Some("EoYICosBCBAYAipA_V16_EMPTY")),
@@ -2883,7 +2975,6 @@ fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_f
         "AnthropicApiDirectBuilder must drop empty redacted_thinking blocks"
     );
 
-    // Verify wire parity on CcNativeBuilder as well.
     let ctx_cc = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc-omitted");
     let mut draft_cc = AttemptDraft::from_shared(shared_req);
     draft_cc.preserve_thinking_signatures = true;
@@ -2931,8 +3022,6 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
         "ep-dirty",
     );
 
-    // 1. Non-advisor server tool `model` stripped + root `type: object` + `anyOf` flattened +
-    //    orphan `tool_use` gets synthesized `tool_result` + invalid `server_tool_use.id` normalized.
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -3014,7 +3103,6 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
     assert_eq!(last["content"][0]["type"], "tool_result");
     assert_eq!(last["content"][0]["tool_use_id"], "toolu_direct_orphan");
 
-    // 2. Advisor tool with internal router model `group/ds-km` is rejected locally.
     let mut bad_adv = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -3037,8 +3125,6 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
     );
 }
 
-/// An endpoint is an account: tool arguments, which both shapes send as they are, and compactions,
-/// which only the Responses shape sends, stay with the one they belong to.
 #[test]
 fn openai_direct_sends_no_ciphertext_of_another_account() {
     use gateway_proto::wire::InboundParser;
@@ -3084,13 +3170,11 @@ fn openai_direct_sends_no_ciphertext_of_another_account() {
                 assert!(!refusal.contains("gAAAAA"), "{refusal}");
             }
         }
-        // Unknown: the endpoint that got it first keeps it; a session that moved sends it to none.
         let unknown = blob("unknown");
         assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_err());
         assert!(fill(mode, "ep-own", false, call(&unknown, json!(["q"]))).is_ok());
         assert!(fill(mode, "ep-other", false, call(&unknown, json!(["q"]))).is_err());
         assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_ok());
-        // Plain text goes anywhere, whatever it looks like.
         for purified in [false, true] {
             let sent = fill(mode, "ep-other", purified, call("gAAAAA-plain", json!([])));
             assert!(sent.unwrap().contains("gAAAAA-plain"));
@@ -3102,5 +3186,96 @@ fn openai_direct_sends_no_ciphertext_of_another_account() {
         assert_eq!(codex_ciphertext_claim(&summary).is_some(), responses);
         let sent = fill(mode, "ep-other", false, compaction).unwrap();
         assert!(!responses || !sent.contains(&summary), "{sent}");
+    }
+}
+
+#[test]
+fn openai_api_direct_respects_pool_service_tier_policy_for_chat_and_responses() {
+    use gateway_ir::PoolServiceTierPolicy;
+
+    let make_draft = |model: &str, client_tier: Option<&str>| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            model,
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "ping"));
+        if let Some(tier) = client_tier {
+            req.params.service_tier = Some(CompactString::new(tier));
+        }
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    for mode in [
+        OpenAiDirectWireMode::ChatCompletions,
+        OpenAiDirectWireMode::Responses,
+    ] {
+        let target = if mode == OpenAiDirectWireMode::ChatCompletions {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        } else {
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)
+        };
+
+        let mut fast_ctx = SlotContext::new(target, "ep-oai-1");
+        fast_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        let fast_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &fast_ctx)
+            .unwrap();
+        let fast_body = serde_json::to_value(&fast_out.payload).unwrap();
+        assert_eq!(fast_body["model"], "gpt-5.4");
+        assert_eq!(fast_body["service_tier"], "priority");
+
+        let mut unsup_ctx = SlotContext::new(target, "ep-oai-1");
+        unsup_ctx.service_tier_policy = PoolServiceTierPolicy::ForceFast;
+        unsup_ctx.service_tier_priority_supported = Some(false);
+        let unsup_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("priority")), &unsup_ctx)
+            .unwrap();
+        let unsup_body = serde_json::to_value(&unsup_out.payload).unwrap();
+        assert!(unsup_body.get("service_tier").is_none());
+
+        let mut std_ctx = SlotContext::new(target, "ep-oai-1");
+        std_ctx.service_tier_policy = PoolServiceTierPolicy::ForceStandard;
+        let std_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4-fast", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_body = serde_json::to_value(&std_out.payload).unwrap();
+        assert_eq!(std_body["model"], "gpt-5.4");
+        assert!(std_body.get("service_tier").is_none());
+
+        let mut mapped_fast = BTreeMap::new();
+        mapped_fast.insert("gpt-5.4".to_owned(), "gpt-5.4-fast".to_owned());
+        let std_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast.clone())
+            .fill(&make_draft("gpt-5.4", Some("priority")), &std_ctx)
+            .unwrap();
+        let std_mapped_body = serde_json::to_value(&std_mapped_out.payload).unwrap();
+        assert_eq!(std_mapped_body["model"], "gpt-5.4");
+        assert!(std_mapped_body.get("service_tier").is_none());
+
+        let mut std_override_ctx = std_ctx.clone();
+        std_override_ctx.model_override = Some("gpt-5.4-fast".to_owned());
+        let std_ov_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", None), &std_override_ctx)
+            .unwrap();
+        let std_ov_body = serde_json::to_value(&std_ov_out.payload).unwrap();
+        assert_eq!(std_ov_body["model"], "gpt-5.4");
+        assert!(std_ov_body.get("service_tier").is_none());
+
+        let unsup_mapped_out = OpenAiApiDirectBuilder::new(mode)
+            .with_model_map(mapped_fast)
+            .fill(&make_draft("gpt-5.4", None), &unsup_ctx)
+            .unwrap();
+        let unsup_mapped_body = serde_json::to_value(&unsup_mapped_out.payload).unwrap();
+        assert_eq!(unsup_mapped_body["model"], "gpt-5.4");
+        assert!(unsup_mapped_body.get("service_tier").is_none());
+
+        let follow_ctx = SlotContext::new(target, "ep-oai-1");
+        let follow_out = OpenAiApiDirectBuilder::new(mode)
+            .fill(&make_draft("gpt-5.4", Some("flex")), &follow_ctx)
+            .unwrap();
+        let follow_body = serde_json::to_value(&follow_out.payload).unwrap();
+        assert_eq!(follow_body["service_tier"], "flex");
     }
 }

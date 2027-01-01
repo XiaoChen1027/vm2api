@@ -144,7 +144,6 @@ function fmtDur(ms: number): string {
   return h % 24 ? `${d}d${h % 24}h` : `${d}d`
 }
 
-/** `MM-DD HH:mm`，抽屉里用不到秒。 */
 function fmtClock(ms: number | null): string {
   return ms
     ? (fmtResetClock(new Date(ms).toISOString())?.slice(0, -3) ?? '—')
@@ -161,7 +160,6 @@ function Section({
   title: string
   note?: ReactNode
   extra?: ReactNode
-  /** 供「查看占位」这类入口定位。 */
   name?: SlotSection
   children: ReactNode
 }) {
@@ -194,8 +192,6 @@ function Item({
     </div>
   )
 }
-
-// ---------- 请求健康 ----------
 
 function healthAxisMarks(range: VmHealthRange) {
   return range === '7d'
@@ -242,7 +238,6 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 function HealthSection({ vm }: { vm: Vm }) {
   const [range, setRange] = useState<VmHealthRange>('24h')
   const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
-  // 切换范围时先留着上一段数据，刻度要跟着数据走，不能跟着按钮走。
   const shown = q.data?.range ?? range
   const length = shown === '7d' ? 84 : 48
   const slotMin = q.data?.slot_min ?? (shown === '7d' ? 120 : 30)
@@ -366,8 +361,6 @@ function HealthSection({ vm }: { vm: Vm }) {
   )
 }
 
-// ---------- 额度窗口 ----------
-
 function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
   const { left, note } = quotaReading(w)
   const t = windowTiming(w, now)
@@ -463,7 +456,6 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
     staleTime: 30_000,
     retry: false,
   })
-  // Gemini 有模型系列读数时，没探测到的 5H/7D 窗口不再单列。
   const byFamily =
     quota.kind === 'readings' &&
     quota.items.some((item) => !all.some((w) => w.key === item.key))
@@ -515,8 +507,6 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
     </Section>
   )
 }
-
-// ---------- 平台专属 ----------
 
 function ClaudeSection({ vm, now }: { vm: Vm; now: number }) {
   const perms = useVmPerms(useVmActions().perms)
@@ -772,7 +762,6 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
         {quotaLabel ? <Item label='额度'>{quotaLabel}</Item> : null}
         {credits ? <Item label='AI 积分'>{credits.display}</Item> : null}
       </dl>
-      {/* 只有核验链接的提示不代表账号有问题，不在这里当警告；链接在环境弹窗里 */}
       {notice && !notice.advisory ? (
         <p className='ve-note mt-3'>
           <b>{notice.label}</b>
@@ -794,8 +783,6 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
     </Section>
   )
 }
-
-// ---------- 调度与占位 ----------
 
 function LoadSection({ vm }: { vm: Vm }) {
   const actions = useVmActions()
@@ -859,8 +846,6 @@ function LoadSection({ vm }: { vm: Vm }) {
     </Section>
   )
 }
-
-// ---------- 出口代理 ----------
 
 type Geo = NonNullable<NonNullable<Vm['proxy']>['geo']>
 
@@ -951,8 +936,6 @@ function ProxySection({ vm }: { vm: Vm }) {
     </Section>
   )
 }
-
-// ---------- 成本 ----------
 
 function CostSection({ vm }: { vm: Vm }) {
   const acc = usageAccountForVm(vm, undefined) ?? vm
@@ -1047,8 +1030,6 @@ function CostSection({ vm }: { vm: Vm }) {
   )
 }
 
-// ---------- 账号与实例 ----------
-
 function AccountSection({ vm, now }: { vm: Vm; now: number }) {
   const actions = useVmActions()
   const admin = Boolean(actions.isAdmin)
@@ -1119,9 +1100,6 @@ function AccountSection({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-// ---------- 全部操作 ----------
-
-/** 正在处理的那一项要转圈并挡住重复点击。 */
 const BUSY = {
   refresh: 'refreshingId',
   usage: 'probingUsageId',
@@ -1133,7 +1111,6 @@ const BUSY = {
   active: 'activatingId',
 } as const
 
-/** Gemini 环境没有 `/vm/$id` 页，完整管理在环境弹窗里。 */
 function FullPageButton({ vm }: { vm: Vm }) {
   const actions = useVmActions()
   if (vm.gemini) {
@@ -1191,9 +1168,6 @@ function ActionsSection({ vm }: { vm: Vm }) {
   )
 }
 
-// ---------- 抽屉 ----------
-
-/** 身份、状态和眼下该做的一步。 */
 export function VmDrawerHead({
   vm,
   now,
@@ -1203,7 +1177,6 @@ export function VmDrawerHead({
   vm: Vm
   now: number
   onOpen: OpenSlot
-  /** 手机面板把该做的那一步固定在底部，这里就不再放。 */
   actionInFoot?: boolean
 }) {
   const actions = useVmActions()
@@ -1288,12 +1261,9 @@ export function VmDrawerBody({
 }: {
   vm: Vm
   now: number
-  /** 打开后直接停在这一段。 */
   section?: SlotSection
-  /** 手机面板跟着正文一起滚动的开头；传了就把额度提到健康前面。 */
   lead?: ReactNode
 }) {
-  // 只读视图只看额度、平台诊断和成本，其余各段都是运维信息和写操作。
   const readOnly = useVmActions().readOnly === true
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -1369,7 +1339,6 @@ function VmDrawerFoot({ vm }: { vm: Vm }) {
   )
 }
 
-/** 右侧单槽运维抽屉，简明巡检和详细运维共用。 */
 export function VmDrawer({
   vm,
   section,
@@ -1379,13 +1348,11 @@ export function VmDrawer({
 }: {
   vm: Vm | null
   section?: SlotSection
-  /** 当前列表里看得见的顺序，用来翻上一台、下一台。 */
   order: string[]
   onOpen: (id: string, section?: SlotSection) => void
   onClose: () => void
 }) {
   const now = useNow()
-  // 关闭动画期间还要画着最后那台，否则抽屉会先变空再滑走。
   const [last, setLast] = useState(vm)
   if (vm && vm !== last) setLast(vm)
   const shown = vm ?? last
@@ -1408,7 +1375,6 @@ export function VmDrawer({
       <SheetContent
         ref={contentRef}
         className='vm-ed ve-drawer sm:max-w-none'
-        // 第一个可聚焦元素是「上一台」，打开就聚焦它容易误触；聚焦抽屉本身。
         onOpenAutoFocus={(e) => {
           e.preventDefault()
           contentRef.current?.focus()
@@ -1453,7 +1419,6 @@ export function VmDrawer({
               <SheetDescription className='sr-only'>
                 {shown.id} 的状态、额度、调度和全部操作
               </SheetDescription>
-              {/* 每台单独挂载，进行中的状态不带到下一台；翻页按钮留在外面，焦点不丢。 */}
               <VmDrawerHead
                 key={shown.id}
                 vm={shown}

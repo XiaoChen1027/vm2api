@@ -240,10 +240,8 @@ function makePool(overrides: Partial<SchedulerPool> = {}): SchedulerPool {
 describe('v4 locked defaults & provider prompt lock', () => {
   it('enforces all v4 locked default values on new pool drafts', () => {
     expect(POOL_LOCKED_DEFAULTS.exclusive_members).toBe(false)
-    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe(
-      'spill_immediately'
-    )
-    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(0)
+    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe('wait_then_spill')
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
     expect(POOL_LOCKED_DEFAULTS.machine_ttl_seconds).toBe(604800)
     expect(POOL_LOCKED_DEFAULTS.session_ttl_seconds).toBe(86400)
     expect(POOL_LOCKED_DEFAULTS.session_queue_max).toBe(16)
@@ -254,8 +252,8 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draft = createDefaultPoolDraft()
     expect(draft.intra_tier_strategy).toBe('inherit')
     expect(draft.exclusive_members).toBe(false)
-    expect(draft.session_overflow_policy).toBe('spill_immediately')
-    expect(draft.session_busy_wait_ms).toBe(0)
+    expect(draft.session_overflow_policy).toBe('wait_then_spill')
+    expect(draft.session_busy_wait_ms).toBe(5000)
     expect(draft.machine_ttl_seconds).toBe(604800)
     expect(draft.session_ttl_seconds).toBe(86400)
     expect(draft.session_queue_max).toBe(16)
@@ -325,7 +323,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
     )
     expect(missingModeDraft.system_prompt_mode).toBe('inherit_global')
 
-    // Retired official_303 canonicalizes cleanly to official_full on read & payload build
     expect(normalizePoolPromptPreset('official_303')).toBe('official_full')
     expect(normalizePoolPromptPreset('official')).toBe('official')
     expect(
@@ -361,7 +358,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draftFromGlobal = createDefaultPoolDraft(customSticky)
     expect(draftFromGlobal.machine_ttl_seconds).toBe(172800)
     expect(draftFromGlobal.session_ttl_seconds).toBe(7200)
-    // 全局粘性开关关闭时，新建池的开关仍取池级缺省，不跟着被关掉。
     expect(draftFromGlobal.machine_sticky_enabled).toBe(
       POOL_LOCKED_DEFAULTS.machine_sticky_enabled
     )
@@ -380,7 +376,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
       session_ttl_seconds: 604800,
     })
 
-    // 两个 TTL 的上下界各自夹取（machine 60..2592000，session 60..604800）。
     expect(
       resolveGlobalStickyPoolDefaults({
         sticky: { machine_ttl_seconds: 99999999, session_ttl_seconds: 1 },
@@ -816,7 +811,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     const payload = buildPoolPayload(draft)
     expect(payload.allowed_models).toEqual([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])
 
-    // PoolPromptTab shows one-click tier presets without expanding full catalog by default
     const qc = new QueryClient()
     const html = renderToStaticMarkup(
       createElement(
@@ -986,7 +980,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         .thinking_signature_replace_mode
     ).toBe('off')
 
-    // Non-zero_inject pools and prompt-locked providers always normalize back to inherit.
     const officialDraft = createDefaultPoolDraft({
       provider_scope: 'anthropic',
       system_prompt_mode: 'official',
@@ -1015,6 +1008,99 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(
       buildPoolPayload(openaiFromPool).thinking_signature_replace_mode
     ).toBe('inherit')
+  })
+
+  it('normalizes service_tier_policy, scopes it to openai pools, and renders force_fast quota warning', async () => {
+    const {
+      SERVICE_TIER_POLICY_LABELS,
+      normalizeServiceTierPolicy,
+      createDefaultPoolDraft,
+      poolToDraft,
+      buildPoolPayload,
+    } = await import('./pool-rules')
+    const { PoolPromptTab } = await import('./prompt-tab')
+    const React = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { QueryClient, QueryClientProvider } =
+      await import('@tanstack/react-query')
+
+    expect(Object.keys(SERVICE_TIER_POLICY_LABELS)).toEqual([
+      'follow_client',
+      'force_fast',
+      'force_standard',
+    ])
+    expect(normalizeServiceTierPolicy('force_fast')).toBe('force_fast')
+    expect(normalizeServiceTierPolicy('FORCE_STANDARD')).toBe('force_standard')
+    expect(normalizeServiceTierPolicy('ultra_fast')).toBe('follow_client')
+
+    const oaiFast = createDefaultPoolDraft({
+      provider_scope: 'openai',
+      service_tier_policy: 'force_fast',
+    })
+    expect(oaiFast.service_tier_policy).toBe('force_fast')
+    expect(
+      buildPoolPayload({ ...oaiFast, name: 'oai-fast' }).service_tier_policy
+    ).toBe('force_fast')
+
+    const anthDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      service_tier_policy: 'force_fast',
+    })
+    expect(anthDraft.service_tier_policy).toBe('follow_client')
+    expect(
+      buildPoolPayload({ ...anthDraft, name: 'anth-pool' }).service_tier_policy
+    ).toBe('follow_client')
+
+    const fromOai = poolToDraft(
+      makePool({
+        id: 'p-oai-std',
+        slug: 'p-oai-std',
+        name: 'OpenAI Std',
+        provider_scope: 'openai',
+        system_prompt_mode: 'passthrough',
+        service_tier_policy: 'force_standard',
+      })
+    )
+    expect(fromOai.service_tier_policy).toBe('force_standard')
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const oaiHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'p-oai-fast-ui',
+            slug: 'p-oai-fast-ui',
+            name: 'OpenAI Fast',
+            provider_scope: 'openai',
+            system_prompt_mode: 'passthrough',
+            service_tier_policy: 'force_fast',
+          }),
+        })
+      )
+    )
+    expect(oaiHtml).toContain('推理速度（service_tier）')
+    expect(oaiHtml).toContain('强制 Fast 会消耗更多账号额度与积分')
+
+    const googleHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'p-google-ui',
+            slug: 'p-google-ui',
+            name: 'Google Pool',
+            provider_scope: 'google',
+            system_prompt_mode: 'passthrough',
+          }),
+        })
+      )
+    )
+    expect(googleHtml).not.toContain('推理速度（service_tier）')
   })
 
   it('lists the affected key and its change before unbinding, and spells out an empty scope', async () => {
@@ -1085,7 +1171,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         ?.find((b) => b.includes('>解绑密钥<'))
 
     try {
-      // Until the change is known the key cannot be unbound.
       const waiting = setKey(key)
       expect(waiting).toContain('受影响的密钥：Strict Client')
       expect(confirmButton(waiting)).toContain('disabled=""')
@@ -1117,8 +1202,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       expect(ready).toContain('所有请求都会被拒绝')
       expect(confirmButton(ready)).not.toContain('disabled=""')
 
-      // Proven-identical legacy keys move to the new rules first, so losing the
-      // last pool can never widen them.
       dialog().handleConfirm?.()
       await vi.waitFor(() =>
         expect(calls).toEqual([
@@ -1127,7 +1210,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         ])
       )
 
-      // Other legacy keys keep the old rules; the consequence is stated.
       const old = (pool_binding_mode: 'strict_pool' | 'legacy_scope') =>
         setKey({
           ...key,
@@ -1257,6 +1339,11 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(normalizeIntraTierStrategy('inherit')).toBe('inherit')
     expect(normalizeIntraTierStrategy(' INHERIT ')).toBe('inherit')
     expect(normalizeIntraTierStrategy('balanced')).toBe('balanced')
+    const quota = poolToDraft(
+      makePool({ intra_tier_strategy: 'quota_balanced' })
+    )
+    expect(buildPoolPayload(quota).intra_tier_strategy).toBe('quota_balanced')
+    expect(INTRA_TIER_STRATEGY_LABELS.quota_balanced).toContain('剩余额度')
     expect(normalizeIntraTierStrategy('round_robin')).toBe('balanced')
     expect(normalizeIntraTierStrategy('least_inflight_swrr')).toBe(
       'least_inflight_swrr'
@@ -1311,6 +1398,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
 
     for (const nonCacheStrat of [
       'balanced',
+      'quota_balanced',
       'fill',
       'ordered',
       'least_inflight_swrr',
@@ -1326,6 +1414,28 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         )
       )
       expect(nonCacheHtml).toContain('id="pool-idle-first-window"')
+    }
+  })
+
+  it('v2_p7_pool_defaults_and_normalize_match_backend_safe_defaults', async () => {
+    expect(POOL_LOCKED_DEFAULTS.session_overflow_policy).toBe('wait_then_spill')
+    expect(POOL_LOCKED_DEFAULTS.session_busy_wait_ms).toBe(5000)
+
+    const draft = createDefaultPoolDraft({ name: 'Safe Pool' })
+    const payload = buildPoolPayload(draft)
+    expect(payload.session_overflow_policy).toBe('wait_then_spill')
+    expect(payload.session_busy_wait_ms).toBe(5000)
+
+    const spy = vi.spyOn(apiModule, 'api').mockResolvedValueOnce({
+      pools: [{ id: 'p-safe', name: 'Safe Pool' }],
+    } as never)
+    try {
+      const pools = await poolsApiModule.listSchedulerPools()
+      expect(pools).toHaveLength(1)
+      expect(pools[0].session_overflow_policy).toBe('wait_then_spill')
+      expect(pools[0].session_busy_wait_ms).toBe(5000)
+    } finally {
+      spy.mockRestore()
     }
   })
 })

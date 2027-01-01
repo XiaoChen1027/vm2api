@@ -1,24 +1,3 @@
-//! Slot exits (proxy bindings) — the "never silently rebind" rule.
-//!
-//! Ports of the binding half of `vm/proxy-pool.mjs` (`parseBoundVmIds` /
-//! `encodeBoundVmIds` :237-283, `clampBindLimit` :162, `allocateForVm` :1584,
-//! `bind` :1625, `unbind` :1670, `unbindVm` :1681, `resolveLocalTarget` :1401,
-//! `ensureLocalForNode` :1309, `getProxyForVm` :2992) and `bindVmProxy`
-//! (`vm/vm-registry.mjs:1250`).
-//!
-//! **Behaviour (design D5, user rule):** a bound exit is never replaced.
-//! Aligned with Node where Node keeps the exit: a bound proxy that is enabled
-//! but probed `fail`/`dead` is kept and the slot boots normally (Node reaches
-//! the same row through `allocateForVm`'s `existing` lookup, which ignores the
-//! probe status). Where Node's `ensureBoundToVm` (:1568) would move the slot —
-//! the proxy was disabled by an operator, or its id no longer exists in the
-//! pool — [`ensure_exit`] returns [`ExitError::ProxyUnavailable`] instead and
-//! leaves the pool untouched; a blocked (IPv6-disabled) proxy is refused as in
-//! Node. Allocation only happens for a slot that has no exit at all and
-//! through the explicit [`ProxyPool::bind`] of the panel's rebind endpoints.
-//! [`assert_exit_change_allowed`] is the runtime check the slot actor applies
-//! before every vm.json write.
-
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use crate::jscompat_local::time::iso_from_ms;
 use crate::kind::{str_or_empty, trimmed};
@@ -32,7 +11,6 @@ pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 
-/// Slot platform reported in bind error details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindPlatform {
     Claude,
@@ -40,7 +18,6 @@ pub enum BindPlatform {
     Gemini,
 }
 
-/// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
 pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
     let v = value?;
     let parsed = match v {
@@ -66,7 +43,6 @@ pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
     if list.is_empty() { None } else { Some(list) }
 }
 
-/// `clampBindLimit(value, fallback)`.
 pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
     let n = match value {
         JsValue::Number(n) => *n,
@@ -74,10 +50,110 @@ pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
         JsValue::Bool(b) => f64::from(u8::from(*b)),
         _ => f64::NAN,
     };
+    normalize_limit(n, fallback)
+}
+
+fn normalize_limit(n: f64, fallback: f64) -> f64 {
     if !n.is_finite() || n.fract() != 0.0 {
         return fallback;
     }
     n.clamp(BIND_LIMIT_MIN, BIND_LIMIT_MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProxySeats {
+    pub used: usize,
+    pub limit: usize,
+}
+
+impl ProxySeats {
+    pub fn new(used: usize, limit: f64) -> Self {
+        Self {
+            used,
+            limit: normalize_limit(limit, MAX_VMS_PER_PROXY) as usize,
+        }
+    }
+
+    pub fn remaining(self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    pub fn check(self) -> Result<(), BindError> {
+        if self.remaining() == 0 {
+            return Err(BindError::BindLimit {
+                max: self.limit as u32,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ProxyState<'a> {
+    pub enabled: bool,
+    pub status: &'a str,
+    pub blocked: Option<&'a str>,
+    pub local: bool,
+}
+
+impl<'a> ProxyState<'a> {
+    pub fn from_public(row: &'a serde_json::Value) -> Self {
+        let text = |key: &str| {
+            row.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
+        let reason = text("blocked_reason");
+        Self {
+            enabled: row["enabled"] == true,
+            status: text("status"),
+            blocked: (!reason.is_empty()).then_some(reason),
+            local: is_local_egress_id(text("id"))
+                || ["host", "kind", "scheme"]
+                    .iter()
+                    .any(|k| text(k).eq_ignore_ascii_case("local")),
+        }
+    }
+
+    pub fn check(self, allow_failed: bool) -> Result<(), BindError> {
+        if !self.enabled || self.status == "dead" || (!allow_failed && self.status == "fail") {
+            return Err(BindError::Disabled);
+        }
+        if let Some(reason) = self.blocked {
+            return Err(BindError::Blocked(reason.into()));
+        }
+        Ok(())
+    }
+
+    pub fn auto_rank(
+        self,
+        seats: ProxySeats,
+        reserved: bool,
+        risk_rank: u8,
+        other_load: usize,
+    ) -> Option<(u8, u8, usize)> {
+        if self.local || reserved || seats.remaining() == 0 {
+            return None;
+        }
+        self.check(false).ok()?;
+        let health = match self.status {
+            "ok" => 0,
+            "unknown" => 1,
+            _ => 2,
+        };
+        Some((health, risk_rank, seats.used.saturating_add(other_load)))
+    }
+}
+
+pub fn public_vm_seats(row: &serde_json::Value) -> ProxySeats {
+    let used = row["bound_vm_ids"].as_array().map_or_else(
+        || row["bound_count"].as_f64().unwrap_or_default() as usize,
+        Vec::len,
+    );
+    ProxySeats::new(
+        used,
+        row["bind_limit"].as_f64().unwrap_or(MAX_VMS_PER_PROXY),
+    )
 }
 
 fn normalize_vm_ids(list: &[JsValue]) -> Vec<String> {
@@ -96,7 +172,6 @@ fn normalize_vm_ids(list: &[JsValue]) -> Vec<String> {
     out
 }
 
-/// `parseBoundVmIds(value)`: array, `{ids}`, JSON text, comma list or single id.
 pub fn parse_bound_vm_ids(value: Option<&JsValue>) -> Vec<String> {
     match value {
         None | Some(JsValue::Null) => Vec::new(),
@@ -129,8 +204,6 @@ fn parse_text(raw: &str) -> Vec<String> {
     normalize_vm_ids(&[JsValue::from(raw)])
 }
 
-/// `encodeBoundVmIds(ids)` — the PG `proxies.bound_vm_id` column encoding:
-/// `null`, the single id, or a JSON array text.
 pub fn encode_bound_vm_ids(ids: &[String]) -> Option<String> {
     let arr: Vec<JsValue> = ids.iter().map(|s| JsValue::from(s.as_str())).collect();
     let next = normalize_vm_ids(&arr);
@@ -143,7 +216,6 @@ pub fn encode_bound_vm_ids(ids: &[String]) -> Option<String> {
     }
 }
 
-/// `boundVmIdsOf(proxy)`.
 pub fn bound_vm_ids_of(row: &JsObject) -> Vec<String> {
     match row.get("bound_vm_ids") {
         Some(JsValue::Array(a)) if !a.is_empty() => parse_bound_vm_ids(row.get("bound_vm_ids")),
@@ -151,10 +223,24 @@ pub fn bound_vm_ids_of(row: &JsObject) -> Vec<String> {
     }
 }
 
+fn has_vm(row: &JsObject, vm_id: &str) -> bool {
+    if let Some(JsValue::Array(ids)) = row.get("bound_vm_ids")
+        && !ids.is_empty()
+        && ids.len() <= BIND_LIMIT_MAX as usize
+        && ids.iter().all(|id| matches!(id, JsValue::String(_)))
+    {
+        return !vm_id.is_empty()
+            && ids
+                .iter()
+                .any(|id| id.as_str().map(jsjson::js_trim) == Some(vm_id));
+    }
+    bound_vm_ids_of(row).iter().any(|v| v == vm_id)
+}
+
 fn set_bound_vm_ids(row: &mut JsObject, ids: &[String]) {
     let arr: Vec<JsValue> = ids.iter().map(|s| JsValue::from(s.as_str())).collect();
     let next = normalize_vm_ids(&arr);
-    // `proxy.bound_vm_ids = next; proxy.bound_vm_id = next[0] || null` (key order for new rows).
+    // Keep `bound_vm_ids` before `bound_vm_id` key order for new rows.
     let first = next.first().cloned();
     row.set(
         "bound_vm_ids",
@@ -163,7 +249,6 @@ fn set_bound_vm_ids(row: &mut JsObject, ids: &[String]) {
     row.set("bound_vm_id", JsValue::from(first));
 }
 
-/// Errors of the pool operations (Node's `{ ok: false, error }` codes).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BindError {
     #[error("proxy_not_found")]
@@ -180,18 +265,13 @@ pub enum BindError {
     LocalNodeMismatch { expected: String },
 }
 
-/// Pool config fields the binding logic reads (`settings.proxy_pool_config`).
 #[derive(Clone, Debug, Default)]
 pub struct PoolConfig {
     pub bind_limit: JsValue,
     pub ipv6_enabled: bool,
-    /// Rows kept for degraded accounts (`degraded_pool_ids`): never auto-allocated.
     pub degraded_pool_ids: Vec<String>,
 }
 
-/// In-memory proxy rows with Node's binding semantics. Rows are kept as JSON
-/// objects so every column the store package persists survives untouched.
-/// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub trait ProxyEligibility: Send + Sync {
@@ -204,9 +284,7 @@ pub struct ProxyPool {
     pub eligibility: Option<std::sync::Arc<dyn ProxyEligibility>>,
     pub rows: Vec<JsObject>,
     pub config: PoolConfig,
-    /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
     pub vm_node_of: VmNodeOf,
-    /// Clock for rows created on the fly (`created_at`).
     pub now_ms: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -245,12 +323,14 @@ impl ProxyPool {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
     }
 
-    fn check_bind_capacity(&self, own: &[String]) -> Result<(), BindError> {
-        let max = self.bind_limit() as u32;
-        if own.len() >= max as usize {
-            return Err(BindError::BindLimit { max });
+    pub(crate) fn state<'a>(&self, row: &'a JsObject) -> ProxyState<'a> {
+        let value = row_value(row);
+        ProxyState {
+            enabled: enabled(row),
+            status: row.get("status").and_then(JsValue::as_str).unwrap_or(""),
+            blocked: proxy_blocked_reason(Some(&value), self.config.ipv6_enabled),
+            local: is_local_egress_proxy(Some(&value)),
         }
-        Ok(())
     }
 
     fn blocked(&self, row: &JsObject) -> Option<&'static str> {
@@ -267,27 +347,22 @@ impl ProxyPool {
             .position(|r| str_or_empty(r.get("id")) == id)
     }
 
-    /// The row that lists `vm_id` (`_rawByVmId`: first match).
     pub fn row_for_vm(&self, vm_id: &str) -> Option<&JsObject> {
         if vm_id.is_empty() {
             return None;
         }
-        self.rows
-            .iter()
-            .find(|r| bound_vm_ids_of(r).iter().any(|v| v == vm_id))
+        self.rows.iter().find(|r| has_vm(r, vm_id))
     }
 
-    /// `getProxyForVm(vmId)`: the slot's row if it is usable (enabled, not dead, not blocked).
     pub fn usable_proxy_for_vm(&self, vm_id: &str) -> Option<&JsObject> {
         let p = self.row_for_vm(vm_id)?;
-        (enabled(p) && status(p) != "dead" && self.blocked(p).is_none()).then_some(p)
+        self.state(p).check(true).ok().map(|_| p)
     }
 
     fn node_of(&self, vm_id: &str) -> Option<String> {
         (self.vm_node_of)(vm_id).filter(|n| !n.is_empty())
     }
 
-    /// `ensureLocalForNode(nodeId)`: one local row per machine, inserted after the last local row.
     pub fn ensure_local_for_node(&mut self, node_id: Option<&str>) -> String {
         let id = local_egress_id_for_node(node_id.unwrap_or(""));
         if self.row_index(&id).is_some() {
@@ -318,7 +393,6 @@ impl ProxyPool {
         id
     }
 
-    /// `resolveLocalTarget(proxyId, nodeId)`.
     pub fn resolve_local_target(
         &mut self,
         proxy_id: &str,
@@ -334,7 +408,6 @@ impl ProxyPool {
         Ok(target)
     }
 
-    /// `bind(proxyId, vmId, { force })` — explicit (re)bind; moves the slot off any other row.
     pub fn bind(
         &mut self,
         proxy_id: &str,
@@ -349,18 +422,17 @@ impl ProxyPool {
         }
         let idx = self.row_index(&proxy_id).ok_or(BindError::NotFound)?;
         let p = &self.rows[idx];
-        if !force && (!enabled(p) || status(p) == "dead") {
-            return Err(BindError::Disabled);
-        }
-        if let Some(b) = self.blocked(p) {
-            return Err(BindError::Blocked(b.into()));
+        if !force {
+            self.state(p).check(true)?;
+        } else if let Some(reason) = self.blocked(p) {
+            return Err(BindError::Blocked(reason.into()));
         }
         if vm.is_empty() {
             return Err(BindError::VmIdRequired);
         }
         let own = bound_vm_ids_of(p);
         if !force && !own.contains(&vm) {
-            self.check_bind_capacity(&own)?;
+            ProxySeats::new(own.len(), self.bind_limit()).check()?;
         }
         self.commit_bind(idx, &vm, own);
         Ok(self.rows[idx].clone())
@@ -384,7 +456,6 @@ impl ProxyPool {
         }
     }
 
-    /// `unbind(proxyId, vmId)`; `None` vm = clear the row.
     pub fn unbind(
         &mut self,
         proxy_id: &str,
@@ -403,7 +474,6 @@ impl ProxyPool {
         Ok(removed)
     }
 
-    /// `unbindVm(vmId)`: drop the slot from every row.
     pub fn unbind_vm(&mut self, vm_id: &str) {
         let vm = jsjson::js_trim(vm_id).to_string();
         if vm.is_empty() {
@@ -418,57 +488,57 @@ impl ProxyPool {
         }
     }
 
-    /// Whether auto-allocation may use this row for a new slot of `owner`, seats aside.
-    fn allocatable(&self, p: &JsObject, owner: Option<&str>, local_target: &str) -> bool {
-        if self
-            .eligibility
+    fn reserved(&self, row: &JsObject, owner: Option<&str>) -> bool {
+        self.eligibility
             .as_ref()
-            .is_some_and(|e| e.reserved(p, owner))
-        {
-            return false;
-        }
-        if self
-            .config
-            .degraded_pool_ids
-            .contains(&str_or_empty(p.get("id")))
-        {
-            return false;
-        }
-        if is_local_egress_proxy(Some(&row_value(p))) && str_or_empty(p.get("id")) != local_target {
-            return false;
-        }
-        let st = status(p);
-        if !enabled(p) || st == "dead" || st == "fail" {
-            return false;
-        }
-        self.blocked(p).is_none()
+            .is_some_and(|e| e.reserved(row, owner))
+            || self
+                .config
+                .degraded_pool_ids
+                .contains(&str_or_empty(row.get("id")))
     }
 
-    /// Free slots on a picked row or across all rows eligible for automatic allocation.
+    pub(crate) fn seats(&self, row: &JsObject) -> ProxySeats {
+        ProxySeats::new(bound_vm_ids_of(row).len(), self.bind_limit())
+    }
+
+    pub fn import_candidate(&self) -> Option<&JsObject> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?.trim();
+                if id.is_empty() || owner_of(row).is_some() {
+                    return None;
+                }
+                let rank =
+                    self.state(row)
+                        .auto_rank(self.seats(row), self.reserved(row, None), 0, 0)?;
+                Some(((rank, id), row))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, row)| row)
+    }
+
     pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
-        let limit = self.bind_limit() as usize;
-        let free = |p: &JsObject| limit.saturating_sub(bound_vm_ids_of(p).len());
         match proxy_id {
             Some(id) => self
                 .row(id)
-                .filter(|p| {
-                    enabled(p)
-                        && !matches!(status(p).as_str(), "dead" | "fail")
-                        && self.blocked(p).is_none()
-                })
-                .map_or(0, free),
+                .filter(|p| self.state(p).check(false).is_ok())
+                .map_or(0, |p| self.seats(p).remaining()),
             None => self
                 .rows
                 .iter()
-                .filter(|p| owner_of(p).is_none() && self.allocatable(p, None, LOCAL_EGRESS_ID))
-                .map(free)
+                .filter(|p| owner_of(p).is_none())
+                .filter_map(|p| {
+                    let seats = self.seats(p);
+                    self.state(p)
+                        .auto_rank(seats, self.reserved(p, None), 0, 0)?;
+                    Some(seats.remaining())
+                })
                 .sum(),
         }
     }
 
-    /// `allocateForVm(vmId, { ownerUserId, allowPlatformFallback })` — healthy row with room,
-    /// same owner first (platform rows as fallback when allowed), `ok` before `unknown`,
-    /// then fewest bound slots; stable order otherwise.
     pub fn allocate_for_vm(
         &mut self,
         vm_id: &str,
@@ -485,8 +555,6 @@ impl ProxyPool {
         )
     }
 
-    /// Like `allocate_for_vm`, additionally rejecting any exit whose IPv4 `/24` is in
-    /// `forbidden_subnets` and (when `forbid_datacenter` is true) any high-risk datacenter ISP.
     pub fn allocate_for_vm_with_filter(
         &mut self,
         vm_id: &str,
@@ -514,23 +582,16 @@ impl ProxyPool {
         if self
             .rows
             .iter()
-            .any(|p| bound_vm_ids_of(p).iter().any(|v| v == vm_id) && self.blocked(p).is_some())
+            .any(|p| has_vm(p, vm_id) && self.blocked(p).is_some())
         {
             return None;
         }
-        if let Some(existing) = self.rows.iter().find(|p| {
-            enabled(p)
-                && self.blocked(p).is_none()
-                && owner_compatible(p)
-                && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
-        }) {
+        if let Some(existing) = self
+            .rows
+            .iter()
+            .find(|p| has_vm(p, vm_id) && enabled(p) && owner_compatible(p))
+        {
             return Some(existing.clone());
-        }
-        let node = self.node_of(vm_id);
-        let local_target = local_egress_id_for_node(node.as_deref().unwrap_or(""));
-        if local_target != LOCAL_EGRESS_ID && self.row_index(LOCAL_EGRESS_ID).is_some() {
-            let n = local_egress_node_id(&local_target);
-            self.ensure_local_for_node(n.as_deref());
         }
         let isp_tier = |p: &JsObject| {
             crate::proxy_risk::classify_proxy_isp_tier(
@@ -553,46 +614,29 @@ impl ProxyPool {
                         .and_then(crate::proxy_risk::ipv4_slash24)
                 })
         };
-        let eligible = |p: &JsObject| {
-            if forbid_datacenter
-                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
-            {
-                return false;
-            }
-            if !forbidden_subnets.is_empty() {
-                if let Some(sub) = row_subnet(p) {
-                    if forbidden_subnets.contains(&sub) {
-                        return false;
-                    }
-                }
-            }
-            self.allocatable(p, owner.as_deref(), &local_target)
-                && self.check_bind_capacity(&bound_vm_ids_of(p)).is_ok()
-        };
-        let mut candidates: Vec<&JsObject> = self
+        let (_, row) = self
             .rows
             .iter()
-            .filter(|p| eligible(p) && owner_of(p) == owner)
-            .collect();
-        if candidates.is_empty() && owner.is_some() && allow_platform_fallback {
-            candidates = self
-                .rows
-                .iter()
-                .filter(|p| eligible(p) && owner_of(p).is_none())
-                .collect();
-        }
-        let score = |p: &JsObject| match status(p).as_str() {
-            "ok" => 0,
-            "unknown" => 1,
-            _ => 2,
-        };
-        candidates.sort_by(|a, b| {
-            score(a)
-                .cmp(&score(b))
-                .then(isp_tier(a).alloc_rank().cmp(&isp_tier(b).alloc_rank()))
-                .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
-        });
-        let pick = str_or_empty(candidates.first()?.get("id"));
+            .filter(|p| owner_compatible(p))
+            .filter_map(|p| {
+                let tier = isp_tier(p);
+                if (forbid_datacenter
+                    && tier == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk)
+                    || (!forbidden_subnets.is_empty()
+                        && row_subnet(p).is_some_and(|s| forbidden_subnets.contains(&s)))
+                {
+                    return None;
+                }
+                let rank = self.state(p).auto_rank(
+                    self.seats(p),
+                    self.reserved(p, owner.as_deref()),
+                    tier.alloc_rank(),
+                    0,
+                )?;
+                Some(((owner_of(p) != owner, rank), p))
+            })
+            .min_by_key(|(rank, _)| *rank)?;
+        let pick = str_or_empty(row.get("id"));
         self.bind(&pick, vm_id, false).ok()
     }
 }
@@ -615,6 +659,80 @@ mod risk_alloc_tests {
     }
 
     #[test]
+    fn bound_lookup_accepts_legacy_rows_and_respects_the_id_cap() {
+        let mut row = JsObject::new().with("bound_vm_id", "old");
+        assert!(has_vm(&row, "old"));
+        row.set(
+            "bound_vm_ids",
+            vec![JsValue::from(" abc "), JsValue::from("abc")],
+        );
+        assert!(has_vm(&row, "abc"));
+        assert!(!has_vm(&row, "old"));
+        row.set(
+            "bound_vm_ids",
+            (0..=32)
+                .map(|i| JsValue::from(format!("vm-{i}")))
+                .collect::<Vec<_>>(),
+        );
+        assert!(has_vm(&row, "vm-31"));
+        assert!(!has_vm(&row, "vm-32"));
+    }
+
+    #[test]
+    fn automatic_binding_never_spends_a_local_seat_when_external_pool_is_full() {
+        let mut pool = ProxyPool::new(
+            vec![mk_proxy("remote", "proxy.example.org", "")],
+            PoolConfig {
+                bind_limit: 0.0.into(),
+                ..Default::default()
+            },
+        );
+        let local = pool.ensure_local_for_node(None);
+        assert_eq!(pool.bind_limit(), 1.0);
+        pool.bind("remote", "claude", false).unwrap();
+        assert!(pool.allocate_for_vm("codex", None, true).is_none());
+        assert_eq!(pool.open_seats(None), 0);
+        pool.bind(&local, "codex", false).unwrap();
+        assert_eq!(
+            pool.allocate_for_vm("codex", None, false)
+                .unwrap()
+                .get("id"),
+            Some(&JsValue::from(local))
+        );
+    }
+
+    #[test]
+    fn failed_rebind_keeps_the_previous_seat_and_honours_ipv6() {
+        let mut pool = ProxyPool::new(
+            vec![
+                mk_proxy("old", "proxy.example.org", ""),
+                mk_proxy("new", "2001:db8::1", ""),
+            ],
+            PoolConfig {
+                bind_limit: 1.0.into(),
+                ..Default::default()
+            },
+        );
+        pool.bind("old", "claude", false).unwrap();
+        assert_eq!(
+            pool.bind("new", "claude", false),
+            Err(BindError::Blocked("ipv6_disabled".into()))
+        );
+        pool.config.ipv6_enabled = true;
+        pool.bind("new", "codex", false).unwrap();
+        assert_eq!(
+            pool.bind("new", "claude", false),
+            Err(BindError::BindLimit { max: 1 })
+        );
+        pool.unbind_vm("codex");
+        pool.rows[1].set("enabled", false);
+        assert_eq!(pool.bind("new", "claude", false), Err(BindError::Disabled));
+        pool.rows.pop();
+        assert_eq!(pool.bind("new", "claude", false), Err(BindError::NotFound));
+        assert_eq!(bound_vm_ids_of(&pool.rows[0]), ["claude"]);
+    }
+
+    #[test]
     fn allocate_prefers_residential_and_respects_subnet_and_dc_filters() {
         let mut pool = ProxyPool::new(
             vec![
@@ -625,11 +743,9 @@ mod risk_alloc_tests {
             PoolConfig::default(),
         );
 
-        // Residential ISP is chosen first even when listed last.
         let p = pool.allocate_for_vm("vm-a", None, false).unwrap();
         assert_eq!(str_or_empty(p.get("id")), "px-res");
 
-        // Excluding residential's /24 and forbidding datacenter picks unknown over Cogent DC.
         let mut forbidden = HashSet::new();
         forbidden.insert("198.18.0.0/24".to_owned());
         let p2 = pool
@@ -637,7 +753,6 @@ mod risk_alloc_tests {
             .unwrap();
         assert_eq!(str_or_empty(p2.get("id")), "px-unk");
 
-        // Excluding both residential & unknown /24 while forbidding DC yields None (rejects Cogent).
         forbidden.insert("203.0.113.0/24".to_owned());
         assert!(
             pool.allocate_for_vm_with_filter("vm-c", None, false, &forbidden, true)
@@ -691,41 +806,29 @@ mod risk_alloc_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The rule
-
-/// Why the exit is being resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExitPurpose {
-    /// A brand-new slot (`POST /vms/create`): allocation allowed.
     Create {
         owner_user_id: Option<String>,
         allow_platform_fallback: bool,
     },
-    /// Start / recover / restart / automatic revive / migration start / reset rebuild.
     Boot {
         owner_user_id: Option<String>,
         allow_platform_fallback: bool,
     },
 }
 
-/// Outcome of resolving an exit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExitDecision {
-    /// The slot keeps its bound proxy (possibly re-attached to the same row).
     Keep(JsObject),
-    /// The slot had no exit and one was allocated (record must be updated via `bindVmProxy`).
     Assigned(JsObject),
-    /// No exit and nothing allocatable (Node: create proceeds stopped / `proxy_required`).
     NoneAvailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ExitError {
-    /// The slot's bound proxy is missing, disabled, dead, blocked or full. Never rebound.
     #[error("proxy_unavailable")]
     ProxyUnavailable { proxy_id: String, reason: String },
-    /// A command that may not change exits tried to write a different `vm.proxy`.
     #[error("exit_change_forbidden")]
     ExitChangeForbidden {
         from: Option<String>,
@@ -734,7 +837,6 @@ pub enum ExitError {
 }
 
 impl ExitError {
-    /// Detail stored in `unschedulable` (`proxy_required`) so a Node rollback still reads it.
     pub fn unschedulable_detail(&self) -> String {
         match self {
             ExitError::ProxyUnavailable { proxy_id, .. } => {
@@ -745,13 +847,6 @@ impl ExitError {
     }
 }
 
-/// The proxy id a record is bound to (`vm.proxy.id`). Any recorded id counts,
-/// even on a record whose host/port drifted away: the rule protects the id.
-/// `resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy)` (identity/unified-identity.mjs:996)
-/// over the pool row of the exit (`row`) and the record's `proxy` (`fallback`) →
-/// `(proxyGeo, ip)`: a nested `geo` object (row first), else the flat `geo_*` columns; the IP is
-/// `proxyGeo.ip`, the row's / record's `geo_ip` / `exit_ip` / `ip`, else an IP-literal `host`.
-/// `vm.proxy` itself (`bindVmProxy`) carries neither, so the pool row is the source.
 pub fn resolve_proxy_geo_and_ip(
     row: Option<&JsObject>,
     fallback: Option<&JsValue>,
@@ -830,8 +925,6 @@ pub fn bound_proxy_id(vm: &JsValue) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Resolve the exit a slot boots with. A bound slot keeps its proxy or fails;
-/// only an exit-less slot being created gets an allocation (a boot never allocates).
 pub fn ensure_exit(
     pool: &mut ProxyPool,
     vm: &JsValue,
@@ -851,13 +944,10 @@ pub fn ensure_exit(
     if let Some(proxy_id) = bound_proxy_id(vm) {
         return keep_bound(pool, &vm_id, &proxy_id).map(ExitDecision::Keep);
     }
-    // A local-egress record without an id: its exit is the machine's own route.
     if is_local_egress_proxy(vm.get("proxy")) {
         let local = pool.ensure_local_for_node(pool.node_of(&vm_id).as_deref());
         return keep_bound(pool, &vm_id, &local).map(ExitDecision::Keep);
     }
-    // A SOCKS exit recorded without an id (very old records): keep only a row that
-    // already lists this slot at the same endpoint; never guess another row.
     if has_bound_exit(vm.get("proxy")) {
         let want = crate::socks::socks_proxy_endpoint(vm.get("proxy"));
         let row = pool.row_for_vm(&vm_id).cloned();
@@ -875,11 +965,8 @@ pub fn ensure_exit(
             }),
         };
     }
-    // No exit at all. A boot never allocates (SAFEFIX M1, DIFFERENCES D20): "no exit" cannot be
-    // told apart from "had one and lost it" (Node unbind / proxy delete, a package write-back
-    // without proxy, a washed marker), so an exit-less boot answers `NoneAvailable` (409
-    // `proxy_required`). Only create allocates — a row that already lists this slot wins (Node
-    // `allocateForVm` does the same); the operator's allocate / bind commands are explicit.
+    // Boot never allocates an exit for an unbound slot: "never had one" cannot be distinguished
+    // from "lost it", so return `NoneAvailable` (409 `proxy_required`); only Create allocates.
     if matches!(purpose, ExitPurpose::Boot { .. }) {
         return Ok(ExitDecision::NoneAvailable);
     }
@@ -891,7 +978,6 @@ pub fn ensure_exit(
     )
 }
 
-/// Keep `proxy_id` for `vm_id`: usable as is, or re-attachable to the *same* row.
 fn keep_bound(pool: &mut ProxyPool, vm_id: &str, proxy_id: &str) -> Result<JsObject, ExitError> {
     let unavailable = |reason: &str| ExitError::ProxyUnavailable {
         proxy_id: proxy_id.to_string(),
@@ -900,24 +986,18 @@ fn keep_bound(pool: &mut ProxyPool, vm_id: &str, proxy_id: &str) -> Result<JsObj
     let Some(row) = pool.row(proxy_id) else {
         return Err(unavailable("proxy_not_found"));
     };
-    // An operator disable stops the boot; a probe quarantine (`enabled: false,
-    // status: dead` *with* a probe error — Node's own "autoDead" test,
-    // proxy-pool.mjs:2433) does not: the probe only judges health, it never
-    // takes a slot's exit away (plan §6.2, DIFFERENCES.md D13).
+    // Operator disable blocks boot, but probe quarantine (`dead` + `last_error`) does not:
+    // health probes never take a slot's bound exit away.
     if !enabled(row) && !probe_quarantined(row) {
         return Err(unavailable("proxy_disabled"));
     }
     if let Some(b) = pool.blocked(row) {
         return Err(unavailable(b));
     }
-    // Probe status (`ok` / `unknown` / `fail` / `dead`) does not matter: an
-    // enabled exit stays the slot's exit, as in Node.
     if bound_vm_ids_of(row).iter().any(|v| v == vm_id) {
         return Ok(row.clone());
     }
-    // The row lost the slot (stale pool write, or the slot is listed under another
-    // row). Re-attach to the same row only — forced, because a dead status or a
-    // full row must not move the slot elsewhere (Node would allocate another exit).
+    // Re-attach forced to the same row only; never silently move the slot to another exit.
     match pool.bind(proxy_id, vm_id, true) {
         Ok(r) if str_or_empty(r.get("id")) == proxy_id => Ok(r),
         Ok(_) => Err(unavailable("local_target_changed")),
@@ -925,24 +1005,17 @@ fn keep_bound(pool: &mut ProxyPool, vm_id: &str, proxy_id: &str) -> Result<JsObj
     }
 }
 
-/// A row the probe loop parked (`enabled: false`, `status: dead`, non-empty
-/// `last_error`), as opposed to an operator disable (`last_error: null`).
 pub fn probe_quarantined(row: &JsObject) -> bool {
     !enabled(row) && status(row) == "dead" && row.get("last_error").is_some_and(JsValue::truthy)
 }
 
-/// Which commands may change `vm.proxy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitChange {
-    /// Create, or assignment to a slot that had no exit.
     AssignWhenUnbound,
-    /// Panel: proxies bind/unbind/allocate-proxy, `PUT /proxies/:id`, egress reprovision.
     Explicit,
-    /// Everything else (start, recover, revive, reset, migrate, patch, background jobs).
     Forbidden,
 }
 
-/// Runtime assertion before any vm.json write: compares the bound proxy ids.
 pub fn assert_exit_change_allowed(
     old: &JsValue,
     new: &JsValue,
@@ -962,9 +1035,6 @@ pub fn assert_exit_change_allowed(
     }
 }
 
-/// `bindVmProxy(projectRoot, id, proxyInfo)`'s record mutation: the `proxy`
-/// object (connection fields and egress policy) and
-/// `proxy_cli_enabled = hasBoundExit(proxy)`.
 pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
     let value = match proxy {
         Some(p) => {
@@ -1002,7 +1072,7 @@ pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
                     Some(v) => v.clone(),
                 },
             );
-            // Boot builds the helper from vm.proxy, while a live edit uses the pool row.
+            // Boot builds the helper from `vm.proxy`, while a live edit uses the pool row.
             for flag in ["domain_forward", "dns_disable_svcb_https"] {
                 if p.get(flag) == Some(&JsValue::Bool(true)) {
                     o.set(flag, true);
@@ -1017,15 +1087,9 @@ pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
     vm.set("proxy_cli_enabled", bound);
 }
 
-/// The exit rule of each lifecycle operation. Only `Create` may allocate for a
-/// slot without an exit; every other operation keeps the bound proxy or fails
-/// with [`ExitError::ProxyUnavailable`] / `proxy_required`. Explicit rebinds are not lifecycle
-/// operations — they come from the proxy endpoints with [`ExitChange::Explicit`].
 pub fn exit_change_for(op: &crate::state::LifecycleOp) -> ExitChange {
     match op {
         crate::state::LifecycleOp::Create { .. } => ExitChange::AssignWhenUnbound,
-        // SAFEFIX M1: a boot never gives an exit-less slot its first exit (409
-        // `proxy_required`); a bound slot is protected by `ensure_exit` + the write assertion.
         crate::state::LifecycleOp::Start
         | crate::state::LifecycleOp::Recover
         | crate::state::LifecycleOp::Restart
@@ -1086,7 +1150,6 @@ mod proxy_geo_tests {
         let id = |r: Option<JsObject>| r.map(|r| str_or_empty(r.get("id")));
         assert_eq!(pool.open_seats(None), 2);
         assert_eq!(pool.open_seats(Some("kept")), 1);
-        // The slot already on the row stays there; new slots go elsewhere until none is left.
         assert_eq!(
             id(pool.allocate_for_vm("vm-a", None, true)).as_deref(),
             Some("kept")
@@ -1156,7 +1219,6 @@ mod proxy_geo_tests {
             Some("JP")
         );
         assert_eq!(geo.get("ip"), Some(&JsValue::Null));
-        // No geo / exit IP: an IP-literal host is the request IP; a hostname never is.
         assert_eq!(ip.as_deref(), Some("5.6.7.8"));
         let named = obj(r#"{"id":"px-3","host":"proxy.example.com"}"#);
         assert_eq!(resolve_proxy_geo_and_ip(Some(&named), None), (None, None));
@@ -1181,7 +1243,6 @@ mod proxy_geo_tests {
             .expect("should allocate tenant-b's own proxy rather than cross-tenant existing");
         assert_eq!(str_or_empty(allocated.get("id")), "px-tenant-b");
 
-        // Platform VM (`owner = None`) must not reuse a tenant-owned proxy either.
         let mut pool2 = ProxyPool::new(
             vec![obj(
                 r#"{"id":"px-tenant-a","enabled":true,"status":"ok","host":"1.2.3.4","owner_user_id":"user-a","bound_vm_ids":["vm-plat"]}"#,

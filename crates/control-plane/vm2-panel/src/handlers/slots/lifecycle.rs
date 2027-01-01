@@ -1,13 +1,3 @@
-//! Slot lifecycle routes over the vm2-slot service layer (S6): start, stop, reload, recover, delete,
-//! reset and PATCH. Each request becomes one [`SlotCmd`] on the slot's serial queue
-//! ([`SlotLifecycle::execute`], Node's `withVmLock`); this module only maps the request to the
-//! command and the outcome to Node's response bodies (panel-routes.mjs :9629 start, :9781 stop,
-//! :6205 reload, :9738 recover, :7492 DELETE, :7601 reset, :6443 PATCH).
-//!
-//! The record writes, exit rules (never a silent rebind), recycle bin, PG mirror, lifecycle events,
-//! scheduler and watchdog calls are vm2-slot's; their equivalence with Node is proven by vm2-slot's
-//! `golden_s6_ops` (same 26 scenarios through the real Node routes).
-
 use super::js::{or_null, truthy};
 use super::list::{service, unavailable};
 use super::summary::summarize_vm_with_routing;
@@ -20,7 +10,7 @@ use crate::state::PanelState;
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::State;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -28,7 +18,6 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, obj_from_serde, to_serde};
 use vm2_slot::lifecycle::{ResetMode, SlotCmd, SlotLifecycle, StartBy, StepError};
 
-/// `GATEWAY_CAPABILITIES.runtime` / `.kernel` (vm/execution-context.mjs:14).
 const GATEWAY_RUNTIME: &str = "docker-container";
 const GATEWAY_KERNEL: &str = "mixed-os-docker";
 
@@ -36,7 +25,6 @@ fn obj_value(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
 
-/// `p.split('/')[4]` (raw id segment).
 fn seg4(p: &str) -> String {
     p.split('/').nth(4).unwrap_or("").to_owned()
 }
@@ -52,7 +40,6 @@ fn status(s: u16) -> StatusCode {
     StatusCode::from_u16(s).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// `{ ok:false, error:{ code, message } }` (start / recover / reset failures).
 fn step_fail(e: &StepError) -> Response {
     json(
         status(e.status),
@@ -60,7 +47,6 @@ fn step_fail(e: &StepError) -> Response {
     )
 }
 
-/// `{ ok:false, error:{ message } }` (stop / delete validation, where Node sends no code).
 fn message_fail(code: u16, message: &str) -> Response {
     json(
         status(code),
@@ -68,7 +54,6 @@ fn message_fail(code: u16, message: &str) -> Response {
     )
 }
 
-/// `publicVmBootView(summarizeVm(vm))` (panel-api.mjs:243).
 pub fn public_vm_boot_view(summary: &Value) -> Value {
     json!({
         "id": summary.get("id").cloned(),
@@ -85,7 +70,6 @@ pub fn public_vm_boot_view(summary: &Value) -> Value {
     })
 }
 
-/// `publicRuntimeView(runtime) || GATEWAY_CAPABILITIES.runtime`.
 pub fn public_runtime_view(rt: Option<&Value>) -> Value {
     match rt {
         Some(Value::Object(_)) => json!({
@@ -135,8 +119,7 @@ pub(crate) fn no_lifecycle() -> Response {
     )
 }
 
-/// `bindSubscription` of a start or restart: the master key, or a same-origin admin session, may
-/// give a CRAG slot without a license a seat of the host subscription.
+/// Only master key or same-origin admin session may bind a host subscription seat on start.
 pub(super) fn may_bind_seat(state: &PanelState, auth: &AuthContext, meta: &RequestMeta) -> bool {
     let identity = auth.identity();
     auth.is_master_kind()
@@ -146,12 +129,63 @@ pub(super) fn may_bind_seat(state: &PanelState, auth: &AuthContext, meta: &Reque
             && meta.same_origin_post(state.config.base_url.as_deref()))
 }
 
-/// `POST /api/panel/vms/:id/start` (panel-routes.mjs:9629-9737).
 pub async fn start(
+    state: State<PanelState>,
+    meta: Extension<RequestMeta>,
+    auth: Extension<AuthContext>,
+) -> Response {
+    start_request(state, meta, auth, Body::empty()).await
+}
+
+pub(super) async fn start_bound(
+    lc: &Arc<SlotLifecycle>,
+    id: &str,
+    cmd: SlotCmd,
+    expected: Option<String>,
+) -> vm2_slot::lifecycle::CmdResult {
+    let Some(expected) = expected else {
+        return lc.execute(id, cmd).await;
+    };
+    let slot = lc.clone();
+    let vm_id = id.to_owned();
+    lc.exec
+        .run(id, move || async move {
+            let record = slot
+                .deps
+                .store
+                .read(&vm_id)
+                .map_err(|_| StepError::new(500, "vm_read_failed", "读取槽位记录失败"))?
+                .ok_or_else(|| StepError::new(404, "vm_not_found", "槽位不存在"))?;
+            if vm2_slot::exit::bound_proxy_id(&JsValue::Object(record)).as_deref()
+                != Some(&expected)
+            {
+                return Err(StepError::new(
+                    409,
+                    "proxy_mismatch",
+                    "代理与登录时不一致，已停止开机，请核对槽位绑定",
+                ));
+            }
+            slot.run(&vm_id, cmd).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(StepError::new(409, "slot_job_failed", &e.to_string())))
+}
+
+pub async fn start_request(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    body: Body,
 ) -> Response {
+    let body = match crate::body::read_json_body(body, 8192).await {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
+    let expected = match body.get("expected_proxy_id") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(_) => return message_fail(400, "expected_proxy_id must be a non-empty string"),
+        None => None,
+    };
     let Some((svc, lc)) = lifecycle_of(&state) else {
         return if service(&state).is_none() {
             unavailable()
@@ -165,23 +199,18 @@ pub async fn start(
         bind_subscription: may_bind_seat(&state, &auth, &meta),
         actor: actor_of(&auth),
     };
-    match lc.execute(&id, cmd).await {
+    match start_bound(&lc, &id, cmd, expected).await {
         Err(e) => step_fail(&e),
         Ok(done) => {
             let vm = done.vm.as_ref().map(obj_value).unwrap_or(Value::Null);
             let routing = svc.data.routing();
             let summary = summarize_vm_with_routing(&vm, (svc.clock)() as f64, routing.as_ref());
             let tag = svc.data.supplier_tag(&id).await;
-            // vm2-slot reports the boot outcome as `boot_ok` (its `Boot` keeps no engine/action);
-            // the console reads `boot.rust_ok` / `boot.rust.{error,reason,code}` only
-            // (web/src/features/vm/detail-today.ts). DIFFERENCES P6-01.
             let boot = done
                 .extra
                 .get("boot")
                 .map(to_serde)
                 .unwrap_or_else(|| json!({ "ok": true }));
-            // `allocated_proxy` exposes the bound exit without credentials; the exit never changes on
-            // start, so this is the record's exit (publicAllocatedProxy shape).
             let row = match vm
                 .get("proxy")
                 .and_then(|p| p.get("id"))
@@ -205,7 +234,6 @@ pub async fn start(
     }
 }
 
-/// `POST /api/panel/vms/:id/stop` (panel-routes.mjs:9781-9857).
 pub async fn stop(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -228,7 +256,6 @@ pub async fn stop(
         )
         .await
     {
-        // Node: 404 `{ message: 'vm not found' }`, 500 `{ message: halt.error || 'runtime stop failed' }`.
         Err(e) if e.status == 404 => message_fail(404, "vm not found"),
         Err(e) => message_fail(e.status, &e.message),
         Ok(done) => {
@@ -236,7 +263,6 @@ pub async fn stop(
             let routing = svc.data.routing();
             let summary = summarize_vm_with_routing(&vm, (svc.clock)() as f64, routing.as_ref());
             let tag = svc.data.supplier_tag(&id).await;
-            // `publicSlotBoot(halt)`: `{ ok, action }` (engine / rust_ok are undefined for a stop).
             let halt = done.extra.get("halt_view").map(to_serde).unwrap_or_else(|| {
                 json!({ "ok": true, "action": done.extra.get("halt").map(to_serde).unwrap_or(Value::Null) })
             });
@@ -253,7 +279,6 @@ pub async fn stop(
     }
 }
 
-/// `POST /api/panel/vms/:id/reload` (panel-routes.mjs:6205-6216).
 pub async fn reload(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -273,7 +298,6 @@ pub async fn reload(
             &json!({ "ok": false, "error": { "message": e.message, "code": e.code } }),
         ),
         Ok(done) => {
-            // `reloadSlotReady`'s result: `{ ok, action, runtime? }`.
             let mut reload = Map::new();
             reload.insert("ok".into(), json!(true));
             reload.insert(
@@ -295,7 +319,6 @@ pub async fn reload(
     }
 }
 
-/// `POST /api/panel/vms/:id/recover` (panel-routes.mjs:9738-9779): the recovery report.
 pub async fn recover(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -313,8 +336,6 @@ pub async fn recover(
     match lc.execute(&id, SlotCmd::Recover { internal }).await {
         Err(e) => step_fail(&e),
         Ok(done) => {
-            // Node's report `{ vm_id, ok, duration_ms, steps, diagnosis }` (vm2-slot also carries
-            // `diagnosis_ok`, an internal field).
             let mut r = done.extra.clone();
             r.remove("diagnosis_ok");
             let mut o = JsObject::new();
@@ -331,7 +352,6 @@ pub async fn recover(
     }
 }
 
-/// `DELETE /api/panel/vms/:id` (panel-routes.mjs:7492-7600).
 pub async fn delete(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -348,7 +368,6 @@ pub async fn delete(
     if !crate::app::is_valid_vm_id(&id) {
         return message_fail(400, "invalid vm id");
     }
-    // denyIfUserCannotDeleteVm: only admins delete (super/user reached here through the ACL).
     if auth.identity().role != PanelRole::Admin {
         return json(
             StatusCode::FORBIDDEN,
@@ -382,7 +401,6 @@ pub async fn delete(
             if done.extra.get("reclaim_pending") == Some(&JsValue::Bool(true)) {
                 data.insert("reclaim_pending".into(), json!(true));
             }
-            // vm2d extras (24 h recycle bin, plan §6.1 U3; DIFFERENCES P6-03).
             if let Some(t) = done.extra.get("trash_entry") {
                 data.insert("trash_entry".into(), to_serde(t));
             }
@@ -412,7 +430,6 @@ pub async fn delete(
     }
 }
 
-/// `POST /api/panel/vms/:id/reset` (panel-routes.mjs:7601-7730).
 pub async fn reset(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -451,7 +468,6 @@ pub async fn reset(
     {
         Err(e) if e.status == 404 => message_fail(404, "vm not found"),
         Err(e) => {
-            // Rebuild failures after a destroy carry the slot view and the destroy action.
             let vm = lc.deps.store.read(&id).ok().flatten();
             let mut err = Map::new();
             if e.code == "proxy_required" || e.code == "proxy_unavailable" {
@@ -515,13 +531,11 @@ pub async fn reset(
     }
 }
 
-/// `publicAllocatedProxy(proxyPool, bound, ...)` fallback shape (no pool row lookup): never
-/// carries SOCKS credentials.
+/// Public proxy view: never expose SOCKS credentials.
 pub(crate) fn public_allocated_proxy(record: Option<&Value>, row: Option<&Value>) -> Value {
     let Some(rec) = record.filter(|b| truthy(Some(b))) else {
         return Value::Null;
     };
-    // `bound` = the pool row (`{ ...row, enabled, status }`) when known, else the record's exit.
     let merged = match row {
         Some(Value::Object(r)) => {
             let mut m = super::js::clone_obj(Some(rec));
@@ -563,7 +577,6 @@ pub(crate) fn public_allocated_proxy(record: Option<&Value>, row: Option<&Value>
     Value::Object(m)
 }
 
-/// Cast an incoming JSON body to the lifecycle layer's JS object (PATCH).
 pub fn js_body(v: &Value) -> JsObject {
     match v {
         Value::Object(m) => obj_from_serde(m),

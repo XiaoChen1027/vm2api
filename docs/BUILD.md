@@ -67,6 +67,8 @@ git push origin v1.5.006
 >
 > 旧版本的 Go 程序 `kin-worker`、`kin-slot-gate` 不再随 payload、镜像和 Release 附件分发。回滚到旧版本（如 `v2.0.268`、`v2.0.257`）时由旧版镜像自带。
 
+正式发布先校验 tag 提交在 `main` 上且版本匹配，再并行上传附件、构建 amd64 和 arm64 镜像。BuildKit 按触发工作流的完整提交 SHA 读取 Git 源码，两边都禁用构建层缓存，并在镜像里记录该 SHA。每个架构的发布任务等附件成功后，按本次构建返回的 artifact ID 下载 OCI 镜像，校验包摘要、提交和平台。ARM64 仍需通过原生和模拟运行检查。推送时保留 OCI 摘要。临时 OCI 文件保留 1 天，过期后需要重跑对应的构建任务。
+
 控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-proxy`，Rust 1.98.0），amd64 payload 按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像下发给 amd64 集群节点的 `kin-proxy` 取自 payload 的 `bin/kin-egress`。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
 槽位 OS 镜像由 `.github/workflows/guest-images.yml` 独立发布：main 上 `docker/kin-os/`、`docker/kin-kvm/` 或该 workflow 有变化时触发，也可手动运行。四种系统并行构建，各用独立缓存；普通应用发版不再重复构建槽位 OS / KVM runner 镜像。

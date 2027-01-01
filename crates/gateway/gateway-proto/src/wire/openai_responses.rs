@@ -1,24 +1,3 @@
-//! OpenAI Responses (`/v1/responses` HTTP SSE & WebSocket) production wire adapter.
-//!
-//! Responsibilities:
-//! 1. `OpenAiResponsesWireParser`:
-//!    - Step 1 `extract_facts`: streaming `serde` visitor with zero full-history allocation,
-//!      supporting both HTTP JSON payloads and WebSocket `{"type":"response.create","response":{...}}`
-//!      (and flat `response.create`) frames.
-//!    - Step 2 `parse`: unwraps HTTP & WS envelopes (preserving `"generate": false` warmup flags in
-//!      `passthrough.extra_fields`), supports string and item-array `input`, maps `instructions` and
-//!      `system`/`developer` items into `directives`, and flattens `message`, `reasoning` (including
-//!      `ResponsesEncryptedContent` `SealedBlob`), `function_call`/`custom_tool_call` (with
-//!      `namespace__name` qualification), `function_call_output`, `input_image`, and `input_file`
-//!      into `items`.
-//! 2. `OpenAiResponsesStreamEncoder` & `OpenAiResponsesResponseRenderer`:
-//!    - Supports both HTTP SSE (`event: <type>\ndata: {...}\n\n`) and WebSocket bare JSON frames,
-//!      attaching `"type": "<type>"` and strictly incrementing `"sequence_number"` to every frame.
-//!    - Terminates cleanly with `response.completed` or `response.incomplete` (wrapping the full
-//!      assembled `"response": {"id":"resp_...", "output":[...], "usage":{...}}`), or `response.failed`
-//!      on mid-stream errors.
-//!    - **HARD INVARIANT (#22 Iron Law 1)**: NEVER emits `data: [DONE]`.
-
 mod facts;
 
 use crate::crypto_util::{hex_encode_lower, sha256};
@@ -29,7 +8,7 @@ use crate::wire::anthropic::{
     split_data_url,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
-use crate::wire::gemini::is_mock_thought_signature;
+use crate::wire::gemini::{is_real_gemini_thought_signature, lookup_gemini_signature_owner};
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
     ResponseIds, WireError, parse_inline_document_resource,
@@ -52,6 +31,7 @@ use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODEX_ENC_MIN_CHARS: usize = 8;
+const GEMINI_TOOL_SIGNATURE_PREFIX: &str = "rs_gemini_";
 const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
 const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
 const CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES: usize = 16_384;
@@ -89,12 +69,9 @@ struct CodexEncryptedInvalidRegistry {
 static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
 
-/// Ciphertext nobody recorded the issuer of, by the account it was first sent to.
 static CODEX_CIPHERTEXT_CLAIMS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
 
-/// Tool arguments a session has named as ciphertext, by [`codex_ciphertext_scope`] and value, with the
-/// time they were last sent. The oldest goes first when full.
 #[derive(Default)]
 struct CodexNamedCiphertext {
     seen: HashMap<String, Instant>,
@@ -129,7 +106,6 @@ static CODEX_NAMED_CIPHERTEXT: LazyLock<RwLock<CodexNamedCiphertext>> =
 static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedInvalidRegistry::default()));
 
-/// Computes a deterministic 32-hex key for an OpenAI Responses `reasoning.encrypted_content` blob.
 pub fn codex_encrypted_content_owner_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.chars().count() < CODEX_ENC_MIN_CHARS {
@@ -139,7 +115,6 @@ pub fn codex_encrypted_content_owner_key(raw: &str) -> Option<String> {
     Some(hex_encode_lower(&digest)[..32].to_owned())
 }
 
-/// Binds an upstream `reasoning.encrypted_content` blob to the `account_id` that issued it.
 pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
     let acct = account_id.trim();
     if acct.is_empty() {
@@ -158,7 +133,6 @@ pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
     }
 }
 
-/// Marks a `reasoning.encrypted_content` blob permanently unreadable so future rebuilds strip it.
 pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
     let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
         return;
@@ -186,11 +160,7 @@ pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
     }
 }
 
-/// Returns whether `raw_enc` is safe to send on `target_account_id`.
-///
-/// Always strips blobs marked invalid. When lineage is known, restricts to the issuing account;
-/// when lineage is unknown, rejects after a slot switch/purify so foreign encrypted blobs never
-/// leak across accounts.
+/// Rejects invalid blobs, cross-account known issuers, and unknown issuers after slot switch/purify.
 pub fn codex_encrypted_content_allowed_on_account(
     raw_enc: &str,
     target_account_id: &str,
@@ -210,15 +180,13 @@ pub fn codex_encrypted_content_allowed_on_account(
     }
 }
 
-/// The account on record as the issuer of `raw_enc`.
 pub fn codex_encrypted_content_owner(raw_enc: &str) -> Option<CompactString> {
     let key = codex_encrypted_content_owner_key(raw_enc)?;
     let registry = CODEX_ENCRYPTED_CONTENT_OWNERS.read().ok()?;
     registry.owners.get(&key).cloned()
 }
 
-/// Ties ciphertext without a recorded issuer to the account it is sent to, unless it is tied already.
-/// Kept apart from the issuers: the markers it was found by come from the client.
+/// Kept apart from recorded issuers because these markers come from the client.
 pub fn claim_codex_ciphertext(raw_enc: &str, account_id: &str) {
     let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
         return;
@@ -230,14 +198,12 @@ pub fn claim_codex_ciphertext(raw_enc: &str, account_id: &str) {
     }
 }
 
-/// The account [`claim_codex_ciphertext`] tied `raw_enc` to.
 pub fn codex_ciphertext_claim(raw_enc: &str) -> Option<CompactString> {
     let key = codex_encrypted_content_owner_key(raw_enc)?;
     let claims = CODEX_CIPHERTEXT_CLAIMS.read().ok()?;
     claims.owners.get(&key).cloned()
 }
 
-/// One session of one API key, for [`codex_named_ciphertext`]. Empty when either is not known.
 pub fn codex_ciphertext_scope(api_key_id: &str, session_id: &str) -> CompactString {
     if api_key_id.is_empty() || session_id.is_empty() {
         return CompactString::default();
@@ -246,9 +212,7 @@ pub fn codex_ciphertext_scope(api_key_id: &str, session_id: &str) -> CompactStri
     CompactString::from(&hex_encode_lower(&digest)[..32])
 }
 
-/// Whether `raw` is ciphertext by what the session says: the request at hand does (`named`), or an
-/// earlier one of the same `scope` did. A client can lose the label on the way. What it says counts
-/// for its own session only: elsewhere the same words may be plain text.
+/// Scoped per session because clients can drop labels across turns while other sessions may use the same text plainly.
 pub fn codex_named_ciphertext(scope: &str, raw: &str, named: bool) -> bool {
     let key = Some(scope).filter(|scope| !scope.is_empty());
     let key = key.and_then(|scope| {
@@ -268,8 +232,7 @@ pub fn codex_named_ciphertext(scope: &str, raw: &str, named: bool) -> bool {
     known
 }
 
-/// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their
-/// ciphertext sits in `arguments`.
+/// `encrypted_function_args` only names parameter keys; their ciphertext lives in `arguments`.
 pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
     let names = codex_sealed_arg_names(item).unwrap_or_default();
     if names.is_empty() {
@@ -286,14 +249,11 @@ pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The parameters a `function_call` labels as sealed; `None` without a label.
 pub fn codex_sealed_arg_names(item: &Value) -> Option<Vec<String>> {
     let names = item["encrypted_function_args"].as_array()?.iter();
     Some(names.filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
-/// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
-/// (`codex-proxy-rs/transport/request.rs::CROSS_ACCOUNT_IDENTITY_KEYS`).
 static CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| {
         HashSet::from([
@@ -327,8 +287,6 @@ static CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS: LazyLock<HashSet<&'static str>> 
         ])
     });
 
-/// Account-bound session/turn/WS-header keys stripped inside `client_metadata` on slot switch
-/// or session purification (`codex-proxy-rs/transport/request.rs`).
 static CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| {
         HashSet::from([
@@ -386,8 +344,6 @@ fn is_codex_client_metadata_key_stripped(key: &str, switched_or_purified: bool) 
             || CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(canonical))
 }
 
-/// Returns `true` if `val` is a `client_metadata` JSON object containing any key that must be
-/// stripped for the current slot state.
 pub fn codex_client_metadata_needs_scrub(val: &Value, switched_or_purified: bool) -> bool {
     val.as_object().is_some_and(|map| {
         map.keys()
@@ -395,11 +351,6 @@ pub fn codex_client_metadata_needs_scrub(val: &Value, switched_or_purified: bool
     })
 }
 
-/// Sanitizes a Codex `client_metadata` JSON object in-place:
-/// - Always removes cross-account auth/identity keys (and `ws_request_header_*` auth variants).
-/// - On `switched_or_purified`, additionally strips account-bound turn/session/trace/header keys.
-///
-/// Returns `true` if any key was removed.
 pub fn sanitize_codex_client_metadata_map(
     map: &mut Map<String, Value>,
     switched_or_purified: bool,
@@ -409,9 +360,6 @@ pub fn sanitize_codex_client_metadata_map(
     map.len() != before
 }
 
-/// Serializes `value` as strict ASCII-safe compact JSON, escaping every non-ASCII character as
-/// `\uXXXX` (with UTF-16 surrogate pairs for non-BMP codepoints), matching official Codex CLI's
-/// `to_ascii_json_string` for `x-codex-turn-metadata` HTTP headers.
 pub fn serialize_ascii_json_string(value: &Value) -> Option<String> {
     let raw = serde_json::to_string(value).ok()?;
     if raw.is_ascii() {
@@ -491,7 +439,6 @@ fn ensure_resp_prefix(raw_id: &str, ids: &ResponseIds) -> String {
     responses_wire_id(raw_id)
 }
 
-/// Renders `POST /v1/responses/input_tokens` response (`{"object":"response.input_tokens","input_tokens":N}`).
 pub fn render_responses_input_tokens(input_tokens: u64) -> RenderedClientResponse {
     let body = Bytes::from(
         serde_json::to_vec(&json!({
@@ -503,8 +450,6 @@ pub fn render_responses_input_tokens(input_tokens: u64) -> RenderedClientRespons
     RenderedClientResponse::json(StatusCode::OK, body)
 }
 
-/// Builds bare JSON WebSocket event frames (`response.created`, `response.in_progress`,
-/// `response.completed`) for a Codex WebSocket `"generate": false` connection warmup turn.
 pub fn render_ws_warmup_events(model: &str, response_id: Option<&str>) -> Vec<String> {
     let created_at = unix_timestamp_secs();
     let id = ensure_resp_prefix(response_id.unwrap_or(""), &ResponseIds::default());
@@ -547,10 +492,6 @@ pub fn render_ws_warmup_events(model: &str, response_id: Option<&str>) -> Vec<St
     ]
 }
 
-// ============================================================================
-// OpenAI Responses Inbound Parser (HTTP & WebSocket)
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenAiResponsesWireParser;
 
@@ -567,8 +508,6 @@ impl InboundParser for OpenAiResponsesWireParser {
         parse_responses_full(raw, headers)
     }
 }
-
-// --- Step 2 Full Normalization Parse ---
 
 struct UnwrappedResponsesEnvelope {
     payload: Map<String, Value>,
@@ -642,8 +581,7 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     })
 }
 
-// Codex embeds the current role catalog in this one string. Keep every other
-// field (including strict, required, enums and other descriptions) significant.
+// Codex embeds the role catalog here; keep all other schema fields significant.
 fn spawn_agent_contract(tool: &Value) -> Option<Value> {
     let mut contract = tool.clone();
     let description = contract.pointer_mut("/parameters/properties/agent_type/description")?;
@@ -654,8 +592,6 @@ fn spawn_agent_contract(tool: &Value) -> Option<Value> {
     Some(contract)
 }
 
-// Count all spellings the parser maps to the same name, including flat
-// declarations. Only the canonical namespace children can be refreshed.
 fn spawn_agent_count(tool: &Value) -> usize {
     let matches = |namespace: Option<&str>, function: &Value| {
         function["name"].as_str().is_some_and(|name| {
@@ -695,10 +631,8 @@ fn has_multiple_snapshots(items: &[Value]) -> bool {
         == 2
 }
 
-/// Codex replays old MCP catalogs and collaboration role descriptions on resume.
-/// Only roll forward function schemas across *distinct* additional_tools items.
-/// Do this before IR parsing and on the separate native Responses passthrough copy.
-/// Never touch top-level tools, function calls, results, or sealed compactions.
+/// Roll forward stale MCP/role schemas only across distinct `additional_tools` items before IR parse;
+/// never touch top-level tools, calls, results, or sealed compactions.
 pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
     let Some(items) = body.get("input").and_then(Value::as_array) else {
         return;
@@ -707,8 +641,7 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
         return;
     }
 
-    // A flat tool and a namespace child are separate identities. Never relax
-    // conflicts within a single batch or between different kinds of tools.
+    // Flat tools and namespace children are distinct; never relax conflicts within one batch.
     type Position = (usize, usize, Option<usize>);
     let mut stale = HashSet::<Position>::new();
     {
@@ -863,8 +796,7 @@ fn parse_responses_full(
     parse_responses_dom(root, headers)
 }
 
-// Keep the shared DOM immutable. Only envelopes and competing MCP
-// snapshots need the original owned rewrite path.
+// Keep shared DOM immutable; envelopes and competing MCP snapshots use the owned rewrite path.
 pub(crate) fn parse_cached_responses(
     root: &Value,
     headers: &HeaderMap,
@@ -933,7 +865,6 @@ fn parse_responses_payload(
             .insert("generate".to_owned(), Value::Bool(gen_bool));
     }
 
-    // 1. Top-level `instructions`
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
         // Preserve explicit clearing across a previous_response_id warmup.
@@ -955,15 +886,13 @@ fn parse_responses_payload(
         }
     }
 
-    // 2. `input` (string or array of items)
     let has_prev_response_id = obj
         .get("previous_response_id")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     let is_warmup = generate_flag == Some(false);
 
-    // 2a. Parse top-level `tools` & `tool_choice` before `input` so `additional_tools` /
-    // `configuration_update` items inside `input[]` merge cleanly on top of top-level declarations.
+    // Parse top-level tools before `input[]` so `additional_tools`/`configuration_update` merge on top.
     if let Some(tools_val) = obj.get("tools").filter(|v| !v.is_null()) {
         let arr = tools_val
             .as_array()
@@ -984,7 +913,6 @@ fn parse_responses_payload(
             parse_responses_tool_choice(tc_val, &mut req.passthrough.namespaced_tools)?;
     }
 
-    // 2b. `GenerationParams` (parsed before `input[]` so `configuration_update` can override)
     if let Some(mot) = super::parse_opt_u32(obj, "max_output_tokens")?
         .or(super::parse_opt_u32(obj, "max_tokens")?)
         .or(super::parse_opt_u32(obj, "max_completion_tokens")?)
@@ -1036,7 +964,6 @@ fn parse_responses_payload(
     }
     super::apply_cross_protocol_params(obj, &mut req)?;
 
-    // 3. `input` (or fallback `messages` when `input` is absent, e.g. omp 19.4 / mixed clients)
     if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
         match input_val {
             Value::String(s) => {
@@ -1090,7 +1017,6 @@ fn parse_responses_payload(
         ));
     }
 
-    // 5. `PlatformPassthrough` & `session_key`
     if let Some(pck) = obj
         .get("prompt_cache_key")
         .and_then(Value::as_str)
@@ -1220,6 +1146,7 @@ fn parse_responses_input_items(
 ) -> Result<(), WireError> {
     let mut seen_assistant = false;
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut tool_signature = None;
 
     for (idx, item_val) in items.iter().enumerate() {
         let iobj = item_val.as_object().ok_or_else(|| {
@@ -1393,19 +1320,46 @@ fn parse_responses_input_items(
                 }
 
                 let text = (!summary_vec.is_empty()).then(|| summary_vec.join("\n"));
-                let sealed =
-                    enc_opt.map(|encrypted_content| SealedBlob::ResponsesEncryptedContent {
-                        item_id,
-                        encrypted_content,
-                        summary: summary_vec,
-                    });
+                let tool_marker = text.is_none()
+                    && item_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(GEMINI_TOOL_SIGNATURE_PREFIX))
+                    && matches!(
+                        items.get(idx + 1).and_then(|v| v["type"].as_str()),
+                        Some("function_call" | "custom_tool_call")
+                    );
+                let (signature, sealed) = match enc_opt {
+                    Some(raw) => match lookup_gemini_signature_owner(&raw) {
+                        Some(owner) => (
+                            Some(gateway_ir::VendorSignature::new(
+                                VendorProto::Gemini,
+                                Some(owner),
+                                raw,
+                            )),
+                            None,
+                        ),
+                        None => (
+                            None,
+                            Some(SealedBlob::ResponsesEncryptedContent {
+                                item_id,
+                                encrypted_content: raw,
+                                summary: summary_vec,
+                            }),
+                        ),
+                    },
+                    None => (None, None),
+                };
+                if tool_marker && signature.is_some() {
+                    tool_signature = signature;
+                    continue;
+                }
 
                 req.items.push(FlatItem {
                     turn_index: 0,
                     role: FlatRole::Assistant,
                     block: FlatBlock::Thinking {
                         text,
-                        signature: None,
+                        signature,
                         sealed,
                     },
                     block_boundary: true,
@@ -1477,7 +1431,7 @@ fn parse_responses_input_items(
                         call_id,
                         name,
                         args_json,
-                        signature: None,
+                        signature: tool_signature.take(),
                     },
                     block_boundary: true,
                     cache_ttl: None,
@@ -1532,7 +1486,6 @@ fn parse_responses_input_items(
                                 new_tool.name
                             )));
                         }
-                        // Identical schema -> idempotent dedup.
                     } else {
                         req.tools.push(new_tool);
                     }
@@ -1720,7 +1673,6 @@ fn parse_responses_input_items(
                 });
             }
             _ => {
-                // Hosted calls (`web_search_call`, `compaction`, `mcp_call`, etc.)
                 seen_assistant = true;
                 req.items.push(FlatItem {
                     turn_index: 0,
@@ -1944,8 +1896,6 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                 classify_file_attachment(declared.as_deref(), filename.as_deref());
             Some(file_media(kind, media_type, MediaSource::Base64 { data }))
         }
-        // Official Codex `input_audio` (`AudioReference`): `{audio_url: "data:audio/..."}` or
-        // `{file_id}`; legacy Chat-style `{input_audio: {data, format}}` stays accepted.
         "input_audio" | "output_audio" => {
             if let Some(fid) = pobj
                 .get("file_id")
@@ -2166,8 +2116,7 @@ fn parse_responses_message_content(
                             });
                         }
                     }
-                    // A native reference is not a file attachment or a URL. Keep it
-                    // in sequence with the other content parts for Responses replay.
+                    // Keep native video references in sequence with content parts for Responses replay.
                     "input_video_reference" if role != FlatRole::User => {
                         return Err(WireError::InvalidRequest(
                             "input_video_reference requires a user message".into(),
@@ -2431,9 +2380,6 @@ fn build_responses_single_tool(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if ty == "custom" {
-        // Freeform custom tool (`apply_patch` / `exec`): preserve `custom_tool = true` +
-        // `raw_server_spec` for native Responses upstreams while keeping canonical `{"input": string}`
-        // fallback schema for cross-protocol upstreams (parity spec §2.1 #3).
         return FlatToolDef {
             name,
             description,
@@ -2573,10 +2519,6 @@ fn parse_responses_tool_choice(
     Ok(ToolChoice::Auto)
 }
 
-// ============================================================================
-// OpenAI Responses Stream Encoder (HTTP SSE & WebSocket Bare JSON, #22 Iron Law 1 & 6)
-// ============================================================================
-
 fn is_response_annotation(value: &Value) -> bool {
     matches!(
         value["type"].as_str(),
@@ -2584,7 +2526,6 @@ fn is_response_annotation(value: &Value) -> bool {
     )
 }
 
-/// Native Responses video callbacks and results, shared by the decoder and encoder.
 pub fn is_responses_video_item(item: &Value) -> bool {
     matches!(
         item["type"].as_str(),
@@ -2597,7 +2538,6 @@ pub fn is_responses_video_item(item: &Value) -> bool {
     )
 }
 
-/// Native Responses tool search calls and results, shared by the decoder and encoder.
 pub fn is_responses_tool_search_item(item: &Value) -> bool {
     matches!(
         item["type"].as_str(),
@@ -2605,8 +2545,6 @@ pub fn is_responses_tool_search_item(item: &Value) -> bool {
     )
 }
 
-/// Native Responses callback items that reserve an output index on `.added` and emit their
-/// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
 pub fn is_responses_callback_item(item: &Value) -> bool {
     is_responses_video_item(item)
         || is_responses_tool_search_item(item)
@@ -2644,8 +2582,6 @@ enum CustomInputStreamMode {
     FallbackAtClose,
 }
 
-/// Incremental unescaper turning streamed JSON `{"input":"<escaped>"}` chunks back into live
-/// `response.custom_tool_call_input.delta` pieces regardless of SSE/redaction chunk boundaries.
 #[derive(Debug, Default)]
 struct CustomInputStreamState {
     mode: CustomInputStreamMode,
@@ -2778,9 +2714,18 @@ impl CustomInputStreamState {
                         self.pending.clear();
                     }
                 },
-                3..=5 => {}
+                3..=5 => {
+                    if !ch.is_ascii_hexdigit() {
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 6 => {
-                    if let Ok(code) = u16::from_str_radix(&self.pending[2..6], 16) {
+                    if ch.is_ascii_hexdigit()
+                        && let Some(hex) = self.pending.get(2..6)
+                        && let Ok(code) = u16::from_str_radix(hex, 16)
+                    {
                         if !(0xD800..=0xDBFF).contains(&code) {
                             delta.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
                             self.pending.clear();
@@ -2819,11 +2764,28 @@ impl CustomInputStreamState {
                         }
                     }
                 }
-                9..=11 => {}
+                9..=11 => {
+                    if !ch.is_ascii_hexdigit() {
+                        delta.push('\u{FFFD}');
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 12 => {
-                    let hi = u16::from_str_radix(&self.pending[2..6], 16).unwrap_or(0);
-                    if let Ok(lo) = u16::from_str_radix(&self.pending[8..12], 16) {
-                        if (0xDC00..=0xDFFF).contains(&lo) {
+                    let hi = self
+                        .pending
+                        .get(2..6)
+                        .and_then(|s| u16::from_str_radix(s, 16).ok());
+                    let lo = if ch.is_ascii_hexdigit() {
+                        self.pending
+                            .get(8..12)
+                            .and_then(|s| u16::from_str_radix(s, 16).ok())
+                    } else {
+                        None
+                    };
+                    if let (Some(hi), Some(lo)) = (hi, lo) {
+                        if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
                             let cp =
                                 0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(lo - 0xDC00);
                             delta.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
@@ -2856,12 +2818,10 @@ struct ActiveToolCallItem {
     is_custom: bool,
     args_buf: String,
     custom_stream: CustomInputStreamState,
-    /// `*.done` for the arguments went out; `output_item.done` may still wait for the upstream item.
     args_done: bool,
     closed: bool,
 }
 
-/// Text of every part when all of them have `kind`, the only shape official clients can replay.
 fn joined_part_text(parts: &Value, kind: &str) -> Option<String> {
     parts
         .as_array()?
@@ -2870,7 +2830,6 @@ fn joined_part_text(parts: &Value, kind: &str) -> Option<String> {
         .collect()
 }
 
-/// Overwrites `fields` with the upstream values, so the next turn replays them as issued.
 fn restore_upstream_fields(target: &mut Map<String, Value>, upstream: &Value, fields: &[&str]) {
     for field in fields {
         if !upstream[*field].is_null() {
@@ -2883,8 +2842,6 @@ fn restore_upstream_fields(target: &mut Map<String, Value>, upstream: &Value, fi
 pub struct OpenAiResponsesStreamEncoder {
     ids: ResponseIds,
     response_tier: Option<CompactString>,
-    /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
-    /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
     codex_keepalive: bool,
     custom_tool_names: HashSet<String>,
@@ -2949,8 +2906,6 @@ impl OpenAiResponsesStreamEncoder {
         self
     }
 
-    /// Encodes a single [`FlatStreamEvent`] into individual bare JSON strings ready to transmit
-    /// one-by-one as WebSocket text frames.
     pub fn encode_ws_frames(&mut self, ev: FlatStreamEvent) -> Result<Vec<String>, WireError> {
         let prev_mode = self.ws_bare_json;
         self.ws_bare_json = true;
@@ -3058,8 +3013,65 @@ impl OpenAiResponsesStreamEncoder {
         }
     }
 
-    // The upstream original is used only when the client received exactly its text. Masking,
-    // redaction, translation or truncation in between keeps the rebuilt item.
+    // Reuse upstream item only if client received exact text; masking/redaction/truncation keeps rebuilt item.
+    fn emit_gemini_signature(
+        &mut self,
+        index: u32,
+        signature: gateway_ir::VendorSignature,
+        for_tool: bool,
+        out: &mut BytesMut,
+    ) {
+        if !is_real_gemini_thought_signature(&signature) {
+            return;
+        }
+        if !for_tool
+            && self.completed_output.iter().any(|(_, item)| {
+                item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            })
+        {
+            return;
+        }
+        self.ensure_preamble(out);
+        self.close_active_item(out);
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let prefix = if for_tool {
+            GEMINI_TOOL_SIGNATURE_PREFIX
+        } else {
+            "rs_"
+        };
+        let resolved_id = self.ids.synth(prefix, output_index);
+        let mut added = Map::new();
+        added.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        added.insert(
+            "item".to_owned(),
+            json!({
+                "type": "reasoning",
+                "id": resolved_id,
+                "summary": [],
+                "encrypted_content": signature.raw_signature,
+            }),
+        );
+        self.emit_event(out, "response.output_item.added", added);
+        self.active_item = Some(ActiveResponsesItem::Reasoning {
+            upstream_index: index,
+            output_index,
+            item_id: resolved_id,
+            summary_opened: false,
+            text_buf: String::new(),
+            encrypted_content: Some(signature.raw_signature),
+            preset_summary: Vec::new(),
+        });
+        self.close_active_item(out);
+    }
+
     fn close_active_item(&mut self, out: &mut BytesMut) {
         let Some(active) = self.active_item.take() else {
             return;
@@ -3075,8 +3087,7 @@ impl OpenAiResponsesStreamEncoder {
                 preset_summary,
             } => {
                 let upstream = self.take_upstream_item(upstream_index).filter(|item| {
-                    // Raw `reasoning_text` also reaches the client as summary text and stays there:
-                    // replayed as `content`, the upstream would refuse it.
+                    // Raw `reasoning_text` reaches clients as summary text; replaying it as `content` is rejected upstream.
                     joined_part_text(&item["summary"], "summary_text").as_ref() == Some(&text_buf)
                 });
                 if summary_opened {
@@ -3573,10 +3584,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 }
             }
             FlatStreamEvent::ThinkingSignature { index, signature } => {
-                if signature.proto != VendorProto::Gemini
-                    || signature.raw_signature.is_empty()
-                    || is_mock_thought_signature(&signature.raw_signature)
-                {
+                if !is_real_gemini_thought_signature(&signature) {
                     return Ok(());
                 }
                 self.ensure_preamble(out);
@@ -3625,52 +3633,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
             }
             FlatStreamEvent::TextSignature { index, signature } => {
-                if signature.proto != VendorProto::Gemini
-                    || signature.raw_signature.is_empty()
-                    || is_mock_thought_signature(&signature.raw_signature)
-                {
-                    return Ok(());
-                }
-                let already_has_enc = self.completed_output.iter().any(|(_, item)| {
-                    item.get("type").and_then(Value::as_str) == Some("reasoning")
-                        && item
-                            .get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                });
-                if already_has_enc {
-                    return Ok(());
-                }
-                self.ensure_preamble(out);
-                self.close_active_item(out);
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                let resolved_id = self.ids.synth("rs_", output_index);
-                let mut added = Map::new();
-                added.insert(
-                    "output_index".to_owned(),
-                    Value::Number(output_index.into()),
-                );
-                added.insert(
-                    "item".to_owned(),
-                    json!({
-                        "type": "reasoning",
-                        "id": resolved_id,
-                        "summary": [],
-                        "encrypted_content": signature.raw_signature,
-                    }),
-                );
-                self.emit_event(out, "response.output_item.added", added);
-                self.active_item = Some(ActiveResponsesItem::Reasoning {
-                    upstream_index: index,
-                    output_index,
-                    item_id: resolved_id,
-                    summary_opened: false,
-                    text_buf: String::new(),
-                    encrypted_content: Some(signature.raw_signature),
-                    preset_summary: Vec::new(),
-                });
-                self.close_active_item(out);
+                self.emit_gemini_signature(index, signature, false, out);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 if text.is_empty() {
@@ -3866,7 +3829,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         self.completed_output.push((output_index, payload));
                     }
                     _ => {
-                        // Foreign vendor sealed blob -> ignored cleanly.
+                        // Ignore foreign vendor sealed blobs.
                     }
                 }
             }
@@ -4000,11 +3963,14 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 name,
                 is_custom,
                 namespace,
-                ..
+                signature,
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
                     return Ok(());
+                }
+                if let Some(sig) = signature {
+                    self.emit_gemini_signature(index, sig, true, out);
                 }
                 self.ensure_preamble(out);
                 self.close_active_item(out);
@@ -4234,7 +4200,6 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.saw_stop = true;
             }
             FlatStreamEvent::Error(err) => {
-                // Calls that already ended are complete, even if the upstream item never came.
                 self.close_open_tools(out, |slot| slot.args_done);
                 let id = self.effective_response_id();
                 let code = responses_error_code(&err);
@@ -4265,9 +4230,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
     }
 
     fn finish(&mut self, _out: &mut BytesMut) -> Result<(), WireError> {
-        // #22 Iron Law 1 & 6:
-        // - HARD PROHIBITION: NEVER emit `data: [DONE]`!
-        // - Truncated streams (`!self.saw_stop && !self.saw_error`) emit NO fake terminal event.
+        // Never emit `data: [DONE]` or fake terminal events on truncated streams.
         Ok(())
     }
 
@@ -4358,10 +4321,6 @@ fn build_responses_usage_json(u: &FlatUsage) -> Value {
         "total_tokens": prompt + output,
     })
 }
-
-// ============================================================================
-// OpenAI Responses Non-Streaming Response Renderer
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenAiResponsesResponseRenderer;
@@ -4486,11 +4445,10 @@ impl OpenAiResponsesResponseRenderer {
                         None => (None, None, Vec::new()),
                     };
                     if enc_opt.is_none() {
-                        if let Some(sig) = signature.as_ref().filter(|s| {
-                            s.proto == VendorProto::Gemini
-                                && !s.raw_signature.is_empty()
-                                && !is_mock_thought_signature(&s.raw_signature)
-                        }) {
+                        if let Some(sig) = signature
+                            .as_ref()
+                            .filter(|s| is_real_gemini_thought_signature(s))
+                        {
                             enc_opt = Some(sig.raw_signature.clone());
                         }
                     }
@@ -4539,11 +4497,10 @@ impl OpenAiResponsesResponseRenderer {
                     signature,
                     phase,
                 } => {
-                    if let Some(sig) = signature.as_ref().filter(|s| {
-                        s.proto == VendorProto::Gemini
-                            && !s.raw_signature.is_empty()
-                            && !is_mock_thought_signature(&s.raw_signature)
-                    }) {
+                    if let Some(sig) = signature
+                        .as_ref()
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                    {
                         fallback_gemini_sig = Some(sig.raw_signature.clone());
                     }
                     if !text.is_empty() {
@@ -4593,13 +4550,6 @@ impl OpenAiResponsesResponseRenderer {
                     args_json,
                     signature,
                 } => {
-                    if let Some(sig) = signature.as_ref().filter(|s| {
-                        s.proto == VendorProto::Gemini
-                            && !s.raw_signature.is_empty()
-                            && !is_mock_thought_signature(&s.raw_signature)
-                    }) {
-                        fallback_gemini_sig = Some(sig.raw_signature.clone());
-                    }
                     if name.trim().is_empty() {
                         continue;
                     }
@@ -4612,6 +4562,15 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_has_logprobs,
                         &mut output_items,
                     );
+                    if let Some(sig) = signature
+                        .as_ref()
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                    {
+                        output_items.push(json!({
+                            "type":"reasoning", "id":ids.synth(GEMINI_TOOL_SIGNATURE_PREFIX, output_items.len()),
+                            "summary":[], "encrypted_content":sig.raw_signature,
+                        }));
+                    }
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
                         name,
                         response
@@ -4781,15 +4740,8 @@ impl OpenAiResponsesResponseRenderer {
     }
 }
 
-// ============================================================================
-// Gemini `/responses/compact` & Mainstream CLI Compaction Helpers (SSOT)
-// ============================================================================
-
-/// Wire prefix shared with `craggemini` for gateway-synthesized compaction items.
 pub const SELF_COMPACTION_PREFIX: &str = "cmp_v1:";
 
-/// Default handoff summarization instruction appended on explicit `/responses/compact` calls
-/// whose input contains raw conversation history without a trailing compaction prompt.
 pub const DEFAULT_RESPONSES_COMPACT_PROMPT: &str = concat!(
     "You are performing a context checkpoint compaction. ",
     "Create a concise, accurate handoff summary of the conversation above so another assistant can continue the task without the full history. ",
@@ -4799,7 +4751,6 @@ pub const DEFAULT_RESPONSES_COMPACT_PROMPT: &str = concat!(
 
 const OPENCODE_COMPACTION_NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
 
-// OpenCode v1.2.0 defaultPrompt and v2.2.7 buildPrompt(false)/(true)/(true,true) exact SHA-256 digests.
 const OPENCODE_STOCK_COMPACT_SHA256: [&str; 4] = [
     "34ea7e10c83556231782fcf33999582681dc397cb9d49e83ba2ac4d52477001d",
     "9816134b00ca0aea915930daa68289403ab951c8c7334d3ff01fc4818b32135e",
@@ -4882,8 +4833,6 @@ fn header_bool_true(headers: &HeaderMap, name: &str) -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-/// Detects explicit inbound compaction headers sent by Claude Code, Stainless SDK helpers,
-/// or gateway callers.
 pub fn has_compact_header(headers: &HeaderMap) -> bool {
     if header_bool_true(headers, "x-craggemini-compact")
         || header_bool_true(headers, "x-claude-code-compaction")
@@ -5025,8 +4974,6 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
     false
 }
 
-/// Detects Claude Code, Codex CLI, OMP (`oh-my-pi`), OpenCode nudge, and Gemini CLI `/compress`
-/// compaction instructions on normalized flat IR (across all 4 inbound wire protocols).
 pub fn is_compact_flat_request(directives: &[SystemDirective], items: &[FlatItem]) -> bool {
     let has_compact_sys = directives
         .iter()
@@ -5048,8 +4995,125 @@ pub fn is_compact_flat_request(directives: &[SystemDirective], items: &[FlatItem
     false
 }
 
-/// Renders an OpenAI Responses `/v1/responses/compact` non-streaming `response.compaction` JSON
-/// payload matching `craggemini`'s `cmp_v1:` wire format.
+pub fn is_compact_json_body(body: &Value) -> bool {
+    let Some(root) = body.as_object() else {
+        return false;
+    };
+    let mut has_compact_sys = false;
+    for sys_key in [
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_instruction",
+    ] {
+        let Some(val) = root.get(sys_key) else {
+            continue;
+        };
+        match val {
+            Value::String(s) => {
+                if is_compact_system_directive_text(s) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Array(arr) => {
+                if arr.iter().any(|b| {
+                    b.as_str()
+                        .or_else(|| b.get("text").and_then(Value::as_str))
+                        .is_some_and(is_compact_system_directive_text)
+                }) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Object(obj) => {
+                if obj
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_compact_system_directive_text)
+                        })
+                    })
+                {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(Value::String(s)) = root.get("input") {
+        return matches_compact_user_prompt(s, has_compact_sys);
+    }
+
+    let msgs = root
+        .get("messages")
+        .or_else(|| root.get("input"))
+        .or_else(|| root.get("contents"))
+        .and_then(Value::as_array);
+    let Some(msgs) = msgs else {
+        return false;
+    };
+
+    for msg in msgs.iter().rev() {
+        let Some(obj) = msg.as_object() else {
+            if let Some(s) = msg.as_str() {
+                if matches_compact_user_prompt(s, has_compact_sys) {
+                    return true;
+                }
+            }
+            break;
+        };
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+        if matches!(role, "system" | "developer") {
+            continue;
+        }
+        if role != "user" {
+            break;
+        }
+        if let Some(content) = obj.get("content") {
+            match content {
+                Value::String(s) => {
+                    if matches_compact_user_prompt(s, has_compact_sys) {
+                        return true;
+                    }
+                }
+                Value::Array(blocks) => {
+                    for blk in blocks.iter().rev() {
+                        let text = blk.as_str().or_else(|| {
+                            let ty = blk.get("type").and_then(Value::as_str).unwrap_or("text");
+                            matches!(ty, "text" | "input_text")
+                                .then(|| blk.get("text").and_then(Value::as_str))
+                                .flatten()
+                        });
+                        if let Some(t) = text {
+                            if matches_compact_user_prompt(t, has_compact_sys) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+            for p in parts.iter().rev() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if matches_compact_user_prompt(t, has_compact_sys) {
+                        return true;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    false
+}
+
 pub fn render_responses_compaction(
     response: &CollectedFlatResponse,
 ) -> Result<RenderedClientResponse, WireError> {

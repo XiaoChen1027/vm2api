@@ -14,6 +14,7 @@ import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { SiwcPanel } from '@/features/vm/siwc-panel'
+import { useVmPerms } from '@/features/vm/vm-perms'
 
 type CodexImportMode = 'oauth' | 'json' | 'siwc'
 
@@ -100,6 +101,7 @@ export function CodexCredentialPanel({
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
 }) {
   const qc = useQueryClient()
+  const perms = useVmPerms()
   const fileRef = useRef<HTMLInputElement>(null)
   const [picked, setMode] = useState<CodexImportMode>('oauth')
   // SIWC 的第二步必须沿用本槽的授权会话。
@@ -126,7 +128,6 @@ export function CodexCredentialPanel({
     setPickedFile(null)
   }, [vm.id, mode])
 
-  // A saved login remains valid even when the separate quota lookup fails.
   const refreshAfterLogin = async () => {
     let measured = false
     try {
@@ -158,6 +159,7 @@ export function CodexCredentialPanel({
         method: 'POST',
         body: JSON.stringify({
           vm_id: vm.id,
+          expected_proxy_id: vm.proxy_id || vm.proxy?.id,
           type: 'codex',
           mode,
           auth_json: text,
@@ -186,7 +188,10 @@ export function CodexCredentialPanel({
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/generate-auth-url`,
         {
           method: 'POST',
-          body: JSON.stringify({ flavor: 'codex' }),
+          body: JSON.stringify({
+            flavor: 'codex',
+            expected_proxy_id: vm.proxy_id || vm.proxy?.id,
+          }),
         }
       ),
     onSuccess: (data) => {
@@ -257,6 +262,7 @@ export function CodexCredentialPanel({
       {mode === 'siwc' ? (
         <SiwcPanel
           key={vm.id}
+          canToggle={perms.admin}
           vm={vm}
           onCommitted={async (data) => {
             await refreshAfterLogin()

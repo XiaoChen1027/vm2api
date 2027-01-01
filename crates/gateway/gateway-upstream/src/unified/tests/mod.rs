@@ -1,5 +1,3 @@
-//! Scenario-organized test suite for `unified`, preserving original `unified::tests::*` discovery names.
-
 mod billing_crag_and_audit;
 mod caller_paths_4806;
 mod failover_and_routing;
@@ -540,6 +538,12 @@ async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
 #[tokio::test]
 async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
     billing_crag_and_audit::codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority()
+        .await;
+}
+
+#[tokio::test]
+async fn pool_service_tier_policy_option_b_billing_cancel_and_trace_merge() {
+    billing_crag_and_audit::pool_service_tier_policy_option_b_billing_cancel_and_trace_merge()
         .await;
 }
 
