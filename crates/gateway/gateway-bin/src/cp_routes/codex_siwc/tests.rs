@@ -986,6 +986,62 @@ async fn unpaired_codex_logins_and_imports_cannot_overwrite_siwc() {
     }
 }
 
+#[test]
+fn inference_never_falls_back_to_direct_for_other_exits() {
+    for vm in [
+        json!({"proxy": null}),
+        json!({"proxy": {"host": "local"}}),
+        json!({"proxy": {"id": "px-other", "url": " DIRECT "}}),
+        json!({"proxy": {"id": "px-local-offline"}}),
+        json!({"node_id": "offline", "proxy": {"id": "px-local"}}),
+    ] {
+        assert_eq!(
+            inference_proxy(&vm),
+            Err(SiwcCredentialError::ProxyRequired),
+            "{vm}"
+        );
+    }
+    assert_eq!(
+        inference_proxy(&json!({"proxy": {"id": "px-test", "url": "socks5://127.0.0.1:1080"}}))
+            .unwrap(),
+        "socks5h://127.0.0.1:1080"
+    );
+}
+
+#[tokio::test]
+async fn inference_uses_explicit_local_exit_and_refuses_an_unbound_slot() {
+    let f = fixture().await;
+    f.sign_in(SLOT).await;
+    let mut vm = f.vm(SLOT);
+    vm["codex"]["siwc"]["enabled"] = json!(true);
+    seed_codex_vm(&f.rt, SLOT, vm);
+
+    let initial = f.siwc.inference_credential(SLOT).await.unwrap();
+    assert_eq!(initial.proxy_url, "direct");
+    f.mock.push(200, &answer(2, None));
+    let refreshed = f
+        .siwc
+        .force_refresh_inference_credential(SLOT)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.proxy_url, "direct");
+    assert_eq!(refreshed.access_token, "secret-at-2");
+
+    let mut unbound = f.siwc.read_vm(SLOT).unwrap();
+    unbound.remove("proxy");
+    f.rt.vm_store.write_exit(SLOT, &unbound).unwrap();
+    let before = f.mock.token_requests().len();
+    assert!(matches!(
+        f.siwc.inference_credential(SLOT).await,
+        Err(SiwcCredentialError::ProxyRequired)
+    ));
+    assert!(matches!(
+        f.siwc.force_refresh_inference_credential(SLOT).await,
+        Err(SiwcCredentialError::ProxyRequired)
+    ));
+    assert_eq!(f.mock.token_requests().len(), before);
+}
+
 #[tokio::test]
 async fn inference_credential_refreshes_a_near_expiry_token_once() {
     let f = fixture().await;
