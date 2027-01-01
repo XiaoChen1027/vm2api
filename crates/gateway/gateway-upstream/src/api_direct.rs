@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use reqwest::redirect::Policy;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -110,6 +110,7 @@ struct GzipStream {
 
 pub struct ApiDirectBodyStream {
     inner: BoxedReqwestStream,
+    prefetched: VecDeque<Result<Bytes, UpstreamStreamError>>,
     gzip: Option<Box<GzipStream>>,
     idle_timeout: Duration,
     finished: bool,
@@ -122,6 +123,7 @@ impl ApiDirectBodyStream {
             gzip: None,
             idle_timeout,
             finished: false,
+            prefetched: VecDeque::new(),
         }
     }
 
@@ -133,10 +135,14 @@ impl ApiDirectBodyStream {
             gzip: None,
             idle_timeout: Duration::ZERO,
             finished: false,
+            prefetched: VecDeque::new(),
         }
     }
 
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
+        if let Some(item) = self.prefetched.pop_front() {
+            return Some(item);
+        }
         if self.finished {
             return None;
         }
@@ -230,6 +236,86 @@ pub struct ApiDirectResponse {
 }
 
 impl ApiDirectResponse {
+    /// SIWC always requests a stream, but some upstreams omit or mislabel its media type.
+    pub(crate) async fn normalize_siwc_response(&mut self, request_id: &str) {
+        if self.status != StatusCode::OK {
+            return;
+        }
+        let declared = match self
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+        {
+            Some(t) if t.eq_ignore_ascii_case("text/event-stream") => return,
+            Some(t) if t.eq_ignore_ascii_case("application/json") => "json",
+            Some(t) if t.eq_ignore_ascii_case("text/html") => "html",
+            Some(t) if t.eq_ignore_ascii_case("text/plain") => "plain",
+            None | Some("") => "missing",
+            _ => "other",
+        };
+
+        // Only look past a chunk boundary for an incomplete field name, BOM or whitespace.
+        const LIMIT: usize = 256;
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        const FIELDS: &[&[u8]] = &[b"event:", b"data:", b":", b"id:", b"retry:"];
+        let mut prefix = Vec::new();
+        let mut skip = 0;
+        let detected = loop {
+            let mut chunk = match self.body.next_chunk().await {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(err)) => {
+                    self.body.prefetched.push_back(Err(err));
+                    break "stream_error";
+                }
+                None => break "incomplete",
+            };
+            let take = chunk.len().min(LIMIT - prefix.len());
+            prefix.extend_from_slice(&chunk.split_to(take));
+            if !chunk.is_empty() {
+                self.body.prefetched.push_back(Ok(chunk));
+            }
+            let start = prefix
+                .strip_prefix(BOM)
+                .unwrap_or(&prefix)
+                .trim_ascii_start();
+            if FIELDS.iter().any(|field| start.starts_with(field)) {
+                skip = prefix.len() - start.len();
+                self.headers
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                break "sse";
+            }
+            if matches!(start.first(), Some(b'{' | b'[')) {
+                break "json";
+            }
+            if prefix.len() == LIMIT
+                || !(BOM.starts_with(&prefix)
+                    || FIELDS.iter().any(|field| field.starts_with(start)))
+            {
+                break if start.starts_with(b"<") {
+                    "markup"
+                } else {
+                    "unknown"
+                };
+            }
+        };
+        if !prefix.is_empty() {
+            self.body
+                .prefetched
+                .push_front(Ok(Bytes::from(prefix).slice(skip..)));
+        }
+        if detected != "json" || declared != "json" {
+            tracing::warn!(
+                request_id,
+                status = self.status.as_u16(),
+                declared,
+                detected,
+                "SIWC response format"
+            );
+        }
+    }
+
     pub(crate) fn decode_caller_gzip(&mut self) {
         if !self
             .headers
@@ -1166,7 +1252,6 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use serde_json::Value;
     use std::collections::BTreeMap;
-    use std::collections::VecDeque;
     use std::convert::Infallible;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1438,6 +1523,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn siwc_prefix_detection_replays_split_fields_and_preserves_body_errors() {
+        let mut response = ApiDirectResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: ApiDirectBodyStream::from_bytes(Bytes::new()),
+            upstream_url: String::new(),
+            upstream_model: String::new(),
+            selected_key_id: None,
+        };
+        for field in ["event:", "data:", ":", "retry:", "id:"] {
+            let prefix = format!("\u{feff}\r\n{field}");
+            let tail = "x".repeat(1024);
+            let parts = prefix
+                .into_bytes()
+                .into_iter()
+                .map(|b| Ok(Bytes::from(vec![b])));
+            response.headers.clear();
+            response.body = ApiDirectBodyStream::from_bytes(Bytes::new());
+            response.body.inner = Box::pin(futures_util::stream::iter(
+                parts.chain([Ok(Bytes::from(tail.clone()))]),
+            ));
+            response.normalize_siwc_response("split").await;
+            assert_eq!(response.headers[CONTENT_TYPE], "text/event-stream");
+            assert_eq!(
+                response.body.collect_bounded(4096).await.unwrap(),
+                format!("{field}{tail}")
+            );
+        }
+
+        response.headers.clear();
+        let large = format!("data: {}\n\n", "y".repeat(2048));
+        response.body = ApiDirectBodyStream::from_bytes(Bytes::from(large.clone()));
+        response.normalize_siwc_response("large").await;
+        assert_eq!(response.body.collect_bounded(4096).await.unwrap(), large);
+
+        response.headers.clear();
+        response.body = ApiDirectBodyStream::from_bytes(Bytes::from_static(b"da"));
+        response.body.inner = Box::pin(response.body.inner.chain(futures_util::stream::pending()));
+        response.body.idle_timeout = Duration::from_millis(10);
+        response.normalize_siwc_response("timeout").await;
+        assert!(response.headers.is_empty());
+        assert_eq!(response.body.next_chunk().await.unwrap().unwrap(), "da");
+        let err = response.body.next_chunk().await.unwrap().unwrap_err();
+        assert_eq!(err.kind, UpstreamTransportKind::IdleTimeout);
+        assert!(response.body.next_chunk().await.is_none());
+    }
+
+    #[tokio::test]
     async fn siwc_http_requires_a_proxy_before_any_request() {
         let result = ApiDirectClient::default()
             .dispatch_siwc_http(
@@ -1483,6 +1616,7 @@ mod tests {
                     )),
                     idle_timeout: Duration::ZERO,
                     finished: false,
+                    prefetched: VecDeque::new(),
                     gzip: None,
                 },
                 upstream_url: String::new(),
