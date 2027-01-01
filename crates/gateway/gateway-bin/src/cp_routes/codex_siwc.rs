@@ -25,6 +25,7 @@ use vm2_panel::handlers::slots::summary::summarize_vm_with_routing;
 use vm2_panel::routing::RoutingRuntime;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::naming::LOCAL_EGRESS_ID;
 use vm2_slot::siwc::{CREDENTIAL_FILE, holds_credential};
 use vm2_slot::vm_file::{Patch, VmStore};
 
@@ -541,6 +542,19 @@ fn storage(message: &str) -> CodexCredError {
     CodexCredError::new(500, "siwc_storage_failed", message)
 }
 
+fn inference_proxy(vm: &Value) -> Result<String, SiwcCredentialError> {
+    let proxy = credential_proxy(vm)
+        .map_err(|_| SiwcCredentialError::ProxyRequired)?
+        .ok_or(SiwcCredentialError::ProxyRequired)?;
+    // Only a resolved host-local binding may supply ApiDirectClient's direct marker.
+    if proxy.is_empty() && vm["proxy"]["id"] == LOCAL_EGRESS_ID {
+        return Ok("direct".to_owned());
+    }
+    normalize_proxy_url(Some(&proxy))
+        .filter(|url| !url.eq_ignore_ascii_case("direct"))
+        .ok_or(SiwcCredentialError::ProxyRequired)
+}
+
 impl SiwcRuntime {
     fn slot_dir(&self, vm_id: &str) -> PathBuf {
         self.project_root.join("vms").join(vm_id)
@@ -661,10 +675,7 @@ impl SiwcRuntime {
         if !vm2_slot::siwc::is_enabled(&vm) {
             return Err(SiwcCredentialError::Disabled);
         }
-        let proxy = credential_proxy(&to_serde(&JsValue::Object(vm.clone())))
-            .map_err(|_| SiwcCredentialError::ProxyRequired)?
-            .and_then(|url| normalize_proxy_url(Some(&url)))
-            .ok_or(SiwcCredentialError::ProxyRequired)?;
+        let proxy = inference_proxy(&to_serde(&JsValue::Object(vm.clone())))?;
         let mut cred = self
             .load(vm_id)
             .map_err(|_| SiwcCredentialError::Unavailable)?
@@ -715,10 +726,7 @@ impl SiwcRuntime {
         if !vm2_slot::siwc::is_enabled(&vm) {
             return Err(SiwcCredentialError::Disabled);
         }
-        let proxy = credential_proxy(&to_serde(&JsValue::Object(vm)))
-            .map_err(|_| SiwcCredentialError::ProxyRequired)?
-            .and_then(|url| normalize_proxy_url(Some(&url)))
-            .ok_or(SiwcCredentialError::ProxyRequired)?;
+        let proxy = inference_proxy(&to_serde(&JsValue::Object(vm)))?;
         self.load(vm_id)
             .map_err(|_| SiwcCredentialError::Unavailable)?
             .ok_or(SiwcCredentialError::Missing)?;
@@ -846,6 +854,8 @@ impl SiwcRuntime {
             .redirect(reqwest::redirect::Policy::none());
         if let Some(url) = normalize_proxy_url(Some(&proxy)) {
             builder = builder.proxy(reqwest::Proxy::all(&url).map_err(|_| failed())?);
+        } else {
+            builder = builder.no_proxy();
         }
         builder.build().map_err(|_| failed())
     }
