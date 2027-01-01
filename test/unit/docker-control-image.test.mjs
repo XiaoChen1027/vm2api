@@ -162,7 +162,7 @@ test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(
   }
 })
 
-test('release builds inject SAFE_JEV_BUILTIN_API_KEY via BuildKit secret mount only and fail fast when empty', () => {
+test('release builds allow a missing Safe-JEV key and only inject a configured key via BuildKit', () => {
   const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
   const testCi = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8')
   const job = (id) => {
@@ -171,27 +171,21 @@ test('release builds inject SAFE_JEV_BUILTIN_API_KEY via BuildKit secret mount o
     return body
   }
 
-  const verify = job('verify')
-  assert.ok(
-    verify.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
-    'verify job must check SAFE_JEV_BUILTIN_API_KEY secret presence',
-  )
-  assert.match(verify, /if \[ -z "\$key" \]; then[\s\S]*exit 1/)
+  assert.doesNotMatch(job('verify'), /SAFE_JEV_BUILTIN_API_KEY/)
+  assert.equal(release.match(/secrets\.SAFE_JEV_BUILTIN_API_KEY/g)?.length, 2)
 
   for (const arch of ['amd64', 'arm64']) {
     const build = job(`build-${arch}`)
-    assert.ok(
-      build.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
-      `build-${arch} must pass SAFE_JEV_BUILTIN_API_KEY via env`,
-    )
-    assert.ok(
-      build.includes('REQUIRE_SAFE_JEV_BUILTIN_KEY=1'),
-      `build-${arch} must require builtin Safe-JEV key during release build`,
-    )
+    assert.doesNotMatch(build, /REQUIRE_SAFE_JEV_BUILTIN_KEY=1/)
     assert.match(
       build,
-      /secret-envs:\s*\|\s*\n\s*safe_jev_builtin_api_key=SAFE_JEV_BUILTIN_API_KEY/,
-      `build-${arch} must mount SAFE_JEV_BUILTIN_API_KEY via BuildKit secret-envs`,
+      /uses: docker\/build-push-action@\S+\s+env:\s+SAFE_JEV_BUILTIN_API_KEY: \$\{\{ secrets\.SAFE_JEV_BUILTIN_API_KEY \}\}/,
+    )
+    assert.ok(
+      build.includes(
+        "secret-envs: ${{ env.SAFE_JEV_BUILTIN_API_KEY != '' && 'safe_jev_builtin_api_key=SAFE_JEV_BUILTIN_API_KEY' || '' }}",
+      ),
+      `build-${arch} must mount the BuildKit secret only when configured`,
     )
     assert.doesNotMatch(
       build,
