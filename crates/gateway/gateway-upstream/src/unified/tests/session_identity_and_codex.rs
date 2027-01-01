@@ -2732,9 +2732,11 @@ async fn spawn_siwc_responses_proxy(
                 .unwrap()
                 .pop_front()
                 .expect("fake SIWC Responses queue is exhausted");
-            http::Response::builder()
-                .status(status)
-                .header(http::header::CONTENT_TYPE, content_type)
+            let mut response = http::Response::builder().status(status);
+            if !content_type.is_empty() {
+                response = response.header(http::header::CONTENT_TYPE, content_type);
+            }
+            response
                 .body(Full::new(Bytes::from(response_body)))
                 .unwrap()
         }
@@ -2782,6 +2784,83 @@ async fn collect_siwc_stream(mut response: GatewayStreamResponse) -> Bytes {
         body.extend_from_slice(&chunk);
     }
     Bytes::from(body)
+}
+
+#[tokio::test]
+async fn siwc_direct_recognizes_sse_without_reinterpreting_json_or_html() {
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-sse\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sse\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    );
+    let json = r#"{"id":"resp-json","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}"#;
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (StatusCode::OK, "", sse),
+        (StatusCode::OK, "application/json; charset=utf-8", sse),
+        (StatusCode::OK, "text/plain", sse),
+        (StatusCode::OK, "", json),
+        (StatusCode::OK, "application/json", json),
+        (StatusCode::OK, "text/html", "<html>invalid</html>"),
+    ])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url: "direct".to_owned(),
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    for (id, stream, expected) in [
+        ("missing-sse", true, "hello"),
+        ("json-sse", false, "resp-sse"),
+        ("plain-sse", true, "hello"),
+        ("missing-json", false, "resp-json"),
+        ("normal-json", false, "resp-json"),
+        ("html", true, "upstream_decode_error"),
+    ] {
+        let result = runner
+            .execute_unified(siwc_unified_request(&api_key, id, stream, false))
+            .await
+            .unwrap();
+        let body = match result {
+            UnifiedExecutionOutcome::Stream(response) if stream && id != "html" => {
+                collect_siwc_stream(response).await
+            }
+            UnifiedExecutionOutcome::Immediate(response) if !stream || id == "html" => {
+                let status = if id == "html" {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status, status, "{id}");
+                response.body
+            }
+            other => panic!("{id}: unexpected SIWC outcome {other:?}"),
+        };
+        assert!(
+            String::from_utf8_lossy(&body).contains(expected),
+            "{id}: {body:?}"
+        );
+    }
+    assert_eq!(captured.lock().unwrap().len(), 6);
+    server.abort();
 }
 
 #[tokio::test]

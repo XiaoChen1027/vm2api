@@ -1456,7 +1456,7 @@ impl FailoverRunner {
                     outbound_service_tier,
                     service_tier_trace,
                 };
-                let resp = self
+                let mut resp = self
                     .api_direct_client()
                     .dispatch_siwc_http(
                         &credential.proxy_url,
@@ -1471,6 +1471,7 @@ impl FailoverRunner {
                         idle_timeout,
                     )
                     .await?;
+                resp.normalize_siwc_response(&ctx.request_id).await;
                 Ok((
                     resp.status,
                     resp.headers,
