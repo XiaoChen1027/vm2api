@@ -1,6 +1,3 @@
-//! Step C: Transport character hygiene (ANSI / illegal `Cc` control stripping) and
-//! RFC 4648 DataURL image promotion & folding (16-attachment / 15 MiB budget).
-
 use super::agy_strip::apply_staged_items_with_remap;
 use super::config::{DataUrlMode, MAX_TEXT_DATA_URL_ATTACHED_BYTES, MAX_TEXT_DATA_URL_ATTACHMENTS};
 use super::waf_v2::{contains_ascii_ci, scrub_schema_descriptions};
@@ -17,7 +14,6 @@ pub(super) fn apply_transport_hygiene_and_data_urls_with_mode(
     min_b64_len: usize,
     data_url_mode: DataUrlMode,
 ) {
-    // 1. ANSI & control-char hygiene on directives
     let mut dir_edits: Vec<(usize, String)> = Vec::new();
     for (idx, dir) in draft.directives().iter().enumerate() {
         let cleaned = strip_ansi_and_illegal_controls(&dir.text);
@@ -38,7 +34,6 @@ pub(super) fn apply_transport_hygiene_and_data_urls_with_mode(
         }
     }
 
-    // 2. Items: ANSI & control-char hygiene + User image promotion / non-user folding
     let mut attached_count = draft
         .items()
         .iter()
@@ -158,7 +153,6 @@ pub(super) fn apply_transport_hygiene_and_data_urls_with_mode(
         apply_staged_items_with_remap(draft, old_len, staged_items);
     }
 
-    // 3. Tools: ANSI & control-char hygiene on description and schema descriptions
     let mut tool_edits: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
     for (t_idx, tool) in draft.tools().iter().enumerate() {
         let new_desc = tool.description.as_deref().and_then(|d| {
@@ -248,13 +242,10 @@ fn normalize_data_url_mime(raw_mime: &str) -> String {
     }
 }
 
-/// Zero-heap-decode streaming RFC 4648 validator & magic-header/trailer inspector.
-/// Validates every base64 character/quad, computes exact decoded byte length, and inspects
-/// the leading 16 bytes and trailing 32 bytes to verify PNG/JPEG/GIF/WebP integrity.
 fn validate_and_canonicalize_image_base64(mime: &str, raw_b64: &str) -> Option<String> {
     if !matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/heic" | "image/heif"
     ) {
         return None;
     }
@@ -283,7 +274,6 @@ fn validate_and_canonicalize_image_base64(mime: &str, raw_b64: &str) -> Option<S
         return None;
     }
 
-    // Build canonical standard base64 with exact `=` padding.
     let mut canonical = String::with_capacity((trimmed_eq + 3) & !3);
     if has_url {
         for &b in &bytes[..trimmed_eq] {
@@ -353,6 +343,24 @@ fn validate_and_canonicalize_image_base64(mime: &str, raw_b64: &str) -> Option<S
                 && tail_slice.last() == Some(&0x3B)
         }
         "image/webp" => decoded_len >= 30 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP",
+        "image/heic" | "image/heif" => {
+            decoded_len >= 12
+                && &head[4..8] == b"ftyp"
+                && matches!(
+                    &head[8..12],
+                    b"heic"
+                        | b"heix"
+                        | b"hevc"
+                        | b"hevx"
+                        | b"mif1"
+                        | b"msf1"
+                        | b"heif"
+                        | b"heim"
+                        | b"heis"
+                        | b"hevm"
+                        | b"hevs"
+                )
+        }
         _ => false,
     };
 
@@ -501,5 +509,23 @@ fn extract_or_fold_user_data_urls<'a>(
             (Cow::Owned(buf), promoted)
         }
         None => (Cow::Borrowed(text), promoted),
+    }
+}
+
+#[cfg(test)]
+mod heic_magic_tests {
+    use super::validate_and_canonicalize_image_base64;
+
+    #[test]
+    fn validates_heic_and_heif_ftyp_magic_and_rejects_spoofed_bytes() {
+        // Minimal valid ISO BMFF `ftyp` headers (`heic` and `mif1`).
+        let heic_b64 = "AAAAGGZ0eXBoZWljAAAAAAAAAAAA"; // \x00\x00\x00\x18ftypheic\x00...
+        let heif_b64 = "AAAAGGZ0eXBtaWYxAAAAAAAAAAAA"; // \x00\x00\x00\x18ftypmif1\x00...
+        let bogus_b64 = "bm90LWEtaGVpYy1maWxlLWF0LWFsbA=="; // "not-a-heic-file-at-all"
+
+        assert!(validate_and_canonicalize_image_base64("image/heic", heic_b64).is_some());
+        assert!(validate_and_canonicalize_image_base64("image/heif", heif_b64).is_some());
+        assert!(validate_and_canonicalize_image_base64("image/heic", bogus_b64).is_none());
+        assert!(validate_and_canonicalize_image_base64("image/heif", bogus_b64).is_none());
     }
 }

@@ -1,13 +1,3 @@
-//! The machine part of a new slot record — `vm/machine-spec.mjs` (2.0.148.2):
-//! `normalizeVmConfig` (:217), the override checks of `validateVmConfigPatch`
-//! (:262, the three keys a create may override), `resolveMachineSpec` (:377)
-//! and its random identity (`randomSmbios` :134, `randomMac` :329,
-//! `randomSerial` :335, `randomDiskSerial` :342).
-//!
-//! The random draws go through [`MachineRandom`] so a test can feed the
-//! values a Node run drew; the assembly (keys, order, formats, validation
-//! texts) is golden-tested through the create route (`golden_s6b_create`).
-
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 
 pub const VM_MEMORY_OPTIONS: [&str; 9] =
@@ -31,79 +21,16 @@ pub const VM_DISK_GB_MIN: f64 = 1.0;
 pub const VM_DISK_GB_MAX: f64 = 200.0;
 const SERIAL_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-/// `SMBIOS_CATALOG` (manufacturer, product, version, family).
-pub const SMBIOS_CATALOG: [[&str; 4]; 18] = [
-    ["Dell Inc.", "OptiPlex 7090", "1.0", "OptiPlex"],
-    ["Dell Inc.", "Latitude 5440", "1.0", "Latitude"],
-    ["Dell Inc.", "XPS 15 9530", "1.0", "XPS"],
-    [
-        "LENOVO",
-        "ThinkPad T14 Gen 3",
-        "ThinkPad T14 Gen 3",
-        "ThinkPad T14 Gen 3",
-    ],
-    [
-        "LENOVO",
-        "ThinkPad X1 Carbon Gen 11",
-        "ThinkPad X1 Carbon Gen 11",
-        "ThinkPad X1 Carbon Gen 11",
-    ],
-    [
-        "HP",
-        "HP EliteBook 840 G8",
-        "1.0",
-        "103C_5336AN HP EliteBook",
-    ],
-    ["HP", "HP ProBook 450 G9", "1.0", "103C_5336AN HP ProBook"],
-    [
-        "ASUSTeK COMPUTER INC.",
-        "ExpertBook B1502CBA",
-        "1.0",
-        "ExpertBook",
-    ],
-    ["Acer", "TravelMate P215-54", "V1.0", "TravelMate"],
-    ["Framework", "Laptop 13", "1.0", "Laptop"],
-    [
-        "Micro-Star International Co. Ltd.",
-        "Modern 15 A11MU",
-        "1.0",
-        "Modern",
-    ],
-    ["GIGABYTE", "AERO 16 YE5", "1.0", "AERO"],
-    ["Dell Inc.", "Precision 3560", "1.0", "Precision"],
-    ["Dell Inc.", "Inspiron 15 3520", "1.0", "Inspiron"],
-    [
-        "LENOVO",
-        "ThinkCentre M70q Gen 3",
-        "ThinkCentre M70q Gen 3",
-        "ThinkCentre M70q",
-    ],
-    [
-        "HP",
-        "HP EliteDesk 800 G6",
-        "1.0",
-        "103C_53307F HP EliteDesk",
-    ],
-    [
-        "ASUSTeK COMPUTER INC.",
-        "VivoBook 15 X1502ZA",
-        "1.0",
-        "VivoBook",
-    ],
-    ["Acer", "Veriton N4670G", "V1.0", "Veriton"],
-];
+/// Generic synthetic fallback SMBIOS entry; real OEM hardware DBs live only in closed-source kin-computer backup.
+pub const SMBIOS_CATALOG: [[&str; 4]; 1] =
+    [["Standard PC Systems", "Workstation", "1.0", "Workstation"]];
 
-/// The random draws of a machine identity.
 pub trait MachineRandom: Send + Sync {
-    /// `crypto.randomInt(n)`.
     fn int_below(&self, n: usize) -> usize;
-    /// `crypto.randomBytes(n)`.
     fn bytes(&self, n: usize) -> Vec<u8>;
-    /// `crypto.randomUUID()`.
     fn uuid(&self) -> String;
 }
 
-/// `/dev/urandom`.
 pub struct SystemRandom;
 
 impl MachineRandom for SystemRandom {
@@ -111,7 +38,7 @@ impl MachineRandom for SystemRandom {
         if n <= 1 {
             return 0;
         }
-        // Rejection sampling over u32 (unbiased like crypto.randomInt).
+        // Rejection sampling over u32 for unbiased range draw.
         let limit = u32::MAX - (u32::MAX % n as u32);
         loop {
             let b = crate::util::random_bytes(4).unwrap_or_else(|_| vec![0; 4]);
@@ -129,7 +56,6 @@ impl MachineRandom for SystemRandom {
     }
 }
 
-/// `invalid_machine` (400) with Node's message.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct InvalidMachine(pub String);
@@ -181,42 +107,45 @@ fn normalize_kernel_value(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `routing.vm.default_computer_os` when absent or legacy/invalid.
 pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_trim(raw?).to_lowercase().as_str() {
         "linux" => Some("linux"),
+        "macos" | "darwin" | "mac" => Some("macos"),
+        "windows" | "win32" | "win" => Some("windows"),
         _ => None,
     }
 }
 
-/// Legacy compatibility helper for reading persisted `vms/*.json`, `routing.json`, and
-/// exported packages: maps `"linux"` and retired 3-OS values (`macos`/`darwin`/`windows`/
-/// `win32`/`auto`) to `"linux"`, returning `None` for unrecognized values.
 pub fn coerce_legacy_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_trim(raw?).to_lowercase().as_str() {
-        "linux" | "macos" | "darwin" | "windows" | "win32" | "auto" => Some("linux"),
+        "linux" | "auto" => Some("linux"),
+        "macos" | "darwin" | "mac" => Some("macos"),
+        "windows" | "win32" | "win" => Some("windows"),
         _ => None,
     }
 }
 
-/// Concrete computer system → `machine_profile.os_family` (locked to `"linux"`).
-pub fn computer_os_family(_os: &str) -> &'static str {
-    "linux"
+pub fn computer_os_family(os: &str) -> &'static str {
+    match js_trim(os).to_lowercase().as_str() {
+        "macos" | "darwin" | "mac" => "darwin",
+        "windows" | "win32" | "win" => "win32",
+        _ => "linux",
+    }
 }
 
-/// `machine_profile.os_family` → concrete computer system (locked to `"linux"`).
-pub fn computer_os_of_family(_family: &str) -> &'static str {
-    "linux"
+pub fn computer_os_of_family(family: &str) -> &'static str {
+    match js_trim(family).to_lowercase().as_str() {
+        "darwin" | "macos" | "mac" => "macos",
+        "win32" | "windows" | "win" => "windows",
+        _ => "linux",
+    }
 }
 
-/// The fields of `normalizeVmConfig(routing.vm)` a create reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmConfig {
     pub default_runtime: String,
-    /// `routing.vm.default_computer_os` (locked to `"linux"`).
     pub default_computer_os: String,
     pub default_kernel: String,
     pub memory: String,
@@ -226,7 +155,6 @@ pub struct VmConfig {
     pub mac_oui: String,
 }
 
-/// `normalizeVmConfig(raw)` (Claude platform).
 pub fn normalize_vm_config(raw: Option<&JsValue>) -> VmConfig {
     let src = raw
         .and_then(JsValue::as_object)
@@ -292,7 +220,6 @@ fn disk_serial_of(r: &dyn MachineRandom) -> String {
     s.chars().take(20).collect()
 }
 
-/// `resolveMachineSpec({ config, overrides, runtime })` (no account tier on create).
 pub fn resolve_machine_spec(
     config: &VmConfig,
     overrides: Option<&JsValue>,
@@ -335,7 +262,6 @@ pub fn resolve_machine_spec(
                 return Err(InvalidMachine("disk_gb 必须是 1 到 200 的整数".into()));
             }
             if o.contains_key("memory") {
-                // String(patch.memory).trim().toLowerCase()
                 base.memory = js_trim(
                     &o.get("memory")
                         .map(JsValue::to_js_string)
@@ -375,8 +301,6 @@ pub fn resolve_machine_spec(
     Ok(m)
 }
 
-/// `ensureSlotSmbios(vm)`: fill a missing manufacturer / product / family with one catalog row,
-/// keeping an existing serial and uuid. `true` when the record changed.
 pub fn ensure_slot_smbios(vm: &mut JsObject, r: &dyn MachineRandom) -> bool {
     if !vm.get("id").is_some_and(JsValue::truthy) {
         return false;
@@ -412,9 +336,7 @@ pub fn ensure_slot_smbios(vm: &mut JsObject, r: &dyn MachineRandom) -> bool {
     true
 }
 
-/// `regenerateMachineIdentity(machine)` (machine-spec.mjs:422): sizing kept, new
-/// MAC (old OUI when valid), SMBIOS row/serial/uuid and disk serial. Draw order
-/// as Node: catalog row, MAC bytes, serial, uuid, disk serial.
+/// Keeps sizing; preserves valid MAC OUI and draws SMBIOS/MAC/serials in fixed order.
 pub fn regenerate_machine_identity(machine: Option<&JsValue>, r: &dyn MachineRandom) -> JsObject {
     let mut base = match machine {
         Some(JsValue::Object(o)) => o.clone(),
@@ -425,7 +347,6 @@ pub fn regenerate_machine_identity(machine: Option<&JsValue>, r: &dyn MachineRan
         .filter(|v| v.truthy())
         .map(JsValue::to_js_string)
         .unwrap_or_default();
-    // `/^([0-9a-f]{2}:){2}[0-9a-f]{2}/i.exec(mac)?.[0]?.toLowerCase()`
     let old_oui = mac
         .get(..8)
         .filter(|p| {

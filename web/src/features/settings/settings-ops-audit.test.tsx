@@ -389,7 +389,6 @@ describe('notify details', () => {
     )
     expect(weeklyPreviewHtml).toContain('周报快照正文 #weekly')
 
-    // Re-entering while weekly request is still in flight reuses the active request and ignores stale late responses.
     let previewMap: NotifyPreviewMap = {}
     const req1 = startPreviewRequest(previewMap, 'weekly')
     previewMap = req1.map
@@ -408,7 +407,6 @@ describe('notify details', () => {
     expect(pendingWeeklyHtml).toContain('data-slot="skeleton"')
     expect(pendingWeeklyHtml).toMatch(/disabled=""[^>]*>.*刷新预览/s)
 
-    // Out-of-order response: newer refresh #2 resolves first, older #1 arrives later and cannot overwrite #2.
     const req2 = startPreviewRequest(previewMap, 'weekly')
     previewMap = req2.map
     const weekly2 = {
@@ -449,7 +447,6 @@ describe('notify details', () => {
     expect(previewMap.weekly?.error).toBeNull()
     expect(previewMap.weekly?.pending).toBe(false)
 
-    // Per-template error & pending isolation: weekly 503 never leaks into cached daily, and daily stays refreshable.
     const dailyPayload = {
       type: 'daily' as const,
       title: '日报 #1',
@@ -501,7 +498,6 @@ describe('notify details', () => {
     expect(dailyAfterWeeklyErrHtml).not.toContain('预览生成失败')
     expect(dailyAfterWeeklyErrHtml).not.toMatch(/disabled=""[^>]*>.*刷新预览/s)
 
-    // Even when weekly is pending, cached daily remains interactive and refreshable.
     const wPendingReq = startPreviewRequest(isolatedMap, 'weekly')
     const dailyWhileWeeklyPendingHtml = renderWithClient(
       <NotifyPreviewCard
@@ -628,7 +624,6 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
     expect(backupFormatBadge(pgDumpItem)).toBe('PostgreSQL · pg_dump')
     expect(backupEngineOf(pgNdjsonOrphan)).toBe('postgres')
     expect(backupFormatBadge(pgNdjsonOrphan)).toBe('PostgreSQL · NDJSON')
-    // PostgreSQL archives also use .tar.gz, so missing includes.engine stays unknown (let backend validate).
     expect(backupEngineOf(unannotatedTar)).toBeNull()
     expect(backupFormatBadge(unannotatedTar)).toBeNull()
     expect(backupRestoreDisabled(unannotatedTar, 'postgres')).toEqual({
@@ -637,21 +632,18 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
     expect(backupEngineOf(sqliteDbGz)).toBe('sqlite')
     expect(backupFormatBadge(sqliteDbGz)).toBe('SQLite · db.gz')
 
-    // Cross-engine: SQLite .db.gz backup on PostgreSQL server -> download allowed, restore disabled with Chinese reason
     expect(backupActionDisabled(sqliteDbGz)).toBe(false)
     expect(backupRestoreDisabled(sqliteDbGz, 'postgres')).toEqual({
       disabled: true,
       reason:
         '备份引擎（SQLite）与当前数据库（PostgreSQL）不一致，无法直接恢复',
     })
-    // Cross-engine: PG backup on SQLite server -> download allowed, restore disabled with Chinese reason
     expect(backupActionDisabled(pgNdjsonOrphan)).toBe(false)
     expect(backupRestoreDisabled(pgNdjsonOrphan, 'sqlite')).toEqual({
       disabled: true,
       reason:
         '备份引擎（PostgreSQL）与当前数据库（SQLite）不一致，无法直接恢复',
     })
-    // Matching engine -> restore enabled
     expect(backupRestoreDisabled(pgDumpItem, 'postgres')).toEqual({
       disabled: false,
     })
@@ -727,7 +719,6 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
     expect(html).toContain('disk full')
     expect(html).toContain('该备份已失败，无法下载或恢复')
 
-    // Inspect rows individually: matching PG row has restore enabled; cross-engine SQLite row keeps download enabled & disables restore
     const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) || []
     const pgRow = rows.find((r) => r.includes('bak_ok'))
     const sqliteRow = rows.find((r) => r.includes('bak_imported_sqlite'))
@@ -787,7 +778,6 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
       </QueryClientProvider>
     )
 
-    // BackupRecords mounts restore & delete ConfirmDialogs; locate the delete dialog
     const deleteDialog = confirmDialogCalls.find(
       (d) => d.title === '删除这份备份？'
     )
@@ -797,7 +787,6 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
     expect(deleteDialog?.cancelBtnText).toBe('取消')
     expect(deleteDialog?.isLoading).toBe(false)
 
-    // create=0, restore=1, remove=2
     const removeMutation = recordedMutations[2]
     expect(removeMutation).toBeDefined()
     mockApi.mockResolvedValueOnce({ ok: true, deleted: 'bak_del_1' })
@@ -820,7 +809,6 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
       queryKey: backupConfigQueryOptions().queryKey,
     })
 
-    // Re-render with delete mutation pending: ConfirmDialog locks with isLoading=true and blocks re-entry
     confirmDialogCalls.length = 0
     recordedMutations.length = 0
     mutationPendingOverride.pendingIndex = 2

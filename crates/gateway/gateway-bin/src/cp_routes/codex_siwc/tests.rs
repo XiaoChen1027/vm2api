@@ -1,8 +1,7 @@
-//! SIWC sign-in, refresh and keep-alive against a mock authorization server.
-
 use super::*;
 use crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime;
 use crate::cp_routes::codex_cred_runtime::tests::{seed_codex_vm, siwc_runtime};
+use crate::cp_routes::vm_codex::has_codex_credential;
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use axum::Router;
 use axum::http::StatusCode;
@@ -16,7 +15,6 @@ const CLIENT: &str = "app_issued_1";
 const SUBJECT: &str = "user-subject-1";
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
-/// The signing key of the mock, generated once per run (no private key in the repository).
 fn signing_key() -> &'static ring::rsa::KeyPair {
     static KEY: OnceLock<ring::rsa::KeyPair> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -26,7 +24,6 @@ fn signing_key() -> &'static ring::rsa::KeyPair {
             .output()
             .expect("openssl genpkey");
         assert!(out.status.success(), "openssl genpkey failed");
-        // OpenSSL 3.5 writes PKCS#1 here, other versions PKCS#8.
         ring::rsa::KeyPair::from_der(&out.stdout)
             .or_else(|_| ring::rsa::KeyPair::from_pkcs8(&out.stdout))
             .expect("RSA key")
@@ -76,7 +73,6 @@ fn claims(nonce: Option<&str>) -> Value {
     c
 }
 
-/// A token answer whose tokens all contain `secret-`, so a leak is easy to search for.
 fn answer(n: u32, id_token: Option<String>) -> Value {
     let mut a = json!({
         "token_type": "Bearer",
@@ -93,7 +89,6 @@ fn answer(n: u32, id_token: Option<String>) -> Value {
 
 #[derive(Default)]
 struct Mock {
-    /// `(path, form)` of every request.
     hits: Mutex<Vec<(&'static str, HashMap<String, String>)>>,
     jwks_down: std::sync::atomic::AtomicBool,
     answers: Mutex<VecDeque<(u16, String)>>,
@@ -162,7 +157,6 @@ async fn fixture() -> Fixture {
                     .into_owned()
                     .collect();
                 on_token.hits.lock().push(("token", form));
-                // Long enough for a second refresh to arrive while this one is in flight.
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let next = on_token.answers.lock().pop_front();
                 let (status, body) = next.unwrap_or((500, "unexpected request".into()));
@@ -206,7 +200,11 @@ fn callback(state: &str, client_id: &str) -> String {
 impl Fixture {
     async fn generate(&self, vm_id: &str) -> Result<Value, CodexCredError> {
         let body = json!({ "flavor": "siwc" });
-        self.rt.codex_generate_auth_url(vm_id, "", &body).await
+        let proxy = self
+            .rt
+            .require_slot_proxy(&self.vm(vm_id), &body)
+            .map_err(|e| CodexCredError::new(e.status, "proxy_required", e.message))?;
+        self.rt.codex_generate_auth_url(vm_id, &proxy, &body).await
     }
 
     async fn exchange(
@@ -228,7 +226,6 @@ impl Fixture {
             .await
     }
 
-    /// Generate, answer with the (edited) ID token claims and token answer, exchange.
     async fn sign_in_with(
         &self,
         vm_id: &str,
@@ -269,7 +266,43 @@ impl Fixture {
         self.siwc.load(vm_id).unwrap().expect("credential file")
     }
 
-    /// Rewrite the stored credential, e.g. to age it.
+    fn set_test_proxy(&self, vm_id: &str) {
+        let mut vm = self.vm(vm_id);
+        vm["proxy"] = json!({
+            "id": "px-test",
+            "url": format!("http://{}", self.address),
+        });
+        assert!(
+            credential_proxy(&vm).unwrap().is_some(),
+            "test binding must resolve to an outbound proxy"
+        );
+        let JsValue::Object(record) = from_serde(&vm) else {
+            panic!("test VM must remain an object");
+        };
+        self.rt.vm_store.write_exit(vm_id, &record).unwrap();
+        assert!(
+            credential_proxy(&self.vm(vm_id)).unwrap().is_some(),
+            "test binding must be persisted"
+        );
+    }
+
+    fn clear_no_credential_marker(&self, vm_id: &str) {
+        let patched = self
+            .rt
+            .vm_store
+            .patch(vm_id, |record| {
+                vm2_slot::schedule_state::apply_clear_unschedulable(
+                    record,
+                    "credential_import",
+                    CpRoutesState::now_ms(),
+                )
+                .expect("credential import may clear the onboarding marker");
+                vm2_slot::vm_file::Patch::Mutated
+            })
+            .expect("clear the onboarding marker");
+        assert!(patched.is_some(), "the fixture VM must exist");
+    }
+
     fn edit_stored(&self, vm_id: &str, edit: impl FnOnce(&mut Credential)) {
         let mut cred = self.stored(vm_id);
         edit(&mut cred);
@@ -284,6 +317,21 @@ impl Fixture {
             "{why}: metadata written"
         );
     }
+}
+
+#[tokio::test]
+async fn siwc_login_proxy_change_stops_before_jwks_and_token() {
+    let f = fixture().await;
+    let id = "vm-c-01";
+    let link = f.generate(id).await.unwrap();
+    f.set_test_proxy(id);
+    let cb = callback(link["state"].as_str().unwrap(), CLIENT);
+    assert_eq!(
+        code(f.exchange(id, &link, &cb).await),
+        (409, "session_proxy_mismatch".into())
+    );
+    assert!(f.mock.hits.lock().is_empty());
+    f.assert_not_signed_in(id, "proxy changed");
 }
 
 fn code<T>(result: Result<T, CodexCredError>) -> (u16, String) {
@@ -327,7 +375,6 @@ async fn authorization_parameters_of_a_first_sign_in_and_a_reauthorization() {
     assert_eq!(q["code_challenge"], sha256_b64url(&session.code_verifier));
     assert_eq!(q["nonce"], session.nonce);
     assert_eq!(q.len(), 11);
-    // The verifier and the nonce stay on the server.
     assert!(!first.to_string().contains(&session.code_verifier));
 
     f.sign_in("vm-c-01").await;
@@ -364,7 +411,6 @@ fn the_host_id_is_created_once_with_private_permissions() {
         1,
         "no temp file left"
     );
-    // A damaged file is an error, never a silent new identity.
     std::fs::write(dir.join(HOST_ID_FILE), "garbage").unwrap();
     assert!(host_id(&dir).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -437,7 +483,6 @@ async fn a_callback_of_another_sign_in_is_refused_before_any_request() {
     f.assert_not_signed_in("vm-c-01", "refused callback");
 }
 
-/// Every case breaks exactly one rule of an otherwise valid answer.
 #[tokio::test]
 async fn an_answer_that_breaks_one_rule_is_refused_and_not_stored() {
     type Edit = fn(&mut Value, &mut Value);
@@ -496,7 +541,6 @@ async fn an_answer_that_breaks_one_rule_is_refused_and_not_stored() {
         assert_eq!(code(refused), (400, expected.to_owned()), "{why}");
         f.assert_not_signed_in("vm-c-01", why);
     }
-    // The unedited answer passes, and so do several audiences with a matching `azp`.
     f.sign_in_with("vm-c-01", |c, _| {
         c["aud"] = json!([CLIENT, "app_other"]);
         c["azp"] = json!(CLIENT);
@@ -517,7 +561,6 @@ async fn the_code_is_not_spent_while_the_signing_keys_are_unavailable() {
     assert_eq!(code(failed), (502, "siwc_unavailable".into()));
     assert!(f.mock.token_requests().is_empty());
 
-    // The same callback works once the keys are back, and then never again.
     f.mock.jwks_down.store(false, Ordering::SeqCst);
     let nonce = query(session["auth_url"].as_str().unwrap())["nonce"].clone();
     let token = id_token(&claims(Some(&nonce)));
@@ -553,7 +596,6 @@ impl std::io::Write for Log {
     }
 }
 
-/// Tokens exist in `siwc-credentials.json` and nowhere else; the slot is not a Codex account.
 #[tokio::test]
 async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -578,8 +620,6 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
     for _ in 0..2 {
         let e = f.refresh("vm-c-01").await.unwrap_err();
         said += &format!("{} {} {:?}", e.code, e.message, e.data);
-        // A log line first reached by a parallel test was switched off for lack of a subscriber
-        // there; by now it exists, so the second failure is certain to be recorded.
         tracing::callsite::rebuild_interest_cache();
     }
 
@@ -607,6 +647,7 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
             "client_id",
             "earliest_refresh_at",
             "email",
+            "enabled",
             "expires_at",
             "refresh_error",
             "refreshed_at",
@@ -624,7 +665,6 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
     assert_eq!(vm["unschedulable"]["reason"], "no_credential");
     assert_eq!(vm["schedulable"], false);
     assert_eq!(vm["codex"]["installation_id"], "iid");
-    // Dispatch, usage and health probes all start from this presence check.
     assert!(!has_codex_credential(&f.dir, &vm));
     assert!(!crate::cp_wire::slotexec::has_schedulable_credential(
         &f.dir, &vm
@@ -640,8 +680,6 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
     ));
 }
 
-/// A host that only the SOCKS5 server can resolve: the requests can leave through the slot's exit
-/// only, and nothing but the authorization server is contacted.
 #[tokio::test]
 async fn every_request_leaves_through_the_exit_of_the_slot() {
     let f = fixture().await;
@@ -704,12 +742,63 @@ async fn every_request_leaves_through_the_exit_of_the_slot() {
         "{hosts:?}"
     );
 
-    // Without an exit nothing is sent at all.
     let before = f.mock.hits.lock().len();
     let refused = g.sign_in_with("vm-c-02", |_, _| {}).await;
     assert_eq!(code(refused), (400, "proxy_required".into()));
     assert_eq!(f.mock.hits.lock().len(), before);
     socks.abort();
+}
+
+#[tokio::test]
+async fn identity_drift_is_cleared_by_siwc_reauthorization_but_not_token_refresh() {
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSyncRequest, CredentialHealthMode, HealthObserveRequest, Role,
+    };
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    let key = "codex_vm:vm-c-01";
+    let engine = &f.rt.engine;
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "siwc".into(),
+        role: Role::Leader,
+        config_snapshot: serde_json::from_value(json!({
+            "nodes":[{"node_key":key,"node_id":"vm-c-01","node_type":"codex_vm","provider":"openai"}]
+        })).unwrap(),
+        ..Default::default()
+    });
+    let drift = || {
+        engine.observe_health(HealthObserveRequest {
+            node_key: key.into(),
+            source: "inference".into(),
+            http_status: Some(409),
+            error_code: Some("principal_identity_drift".into()),
+            ..Default::default()
+        })
+    };
+    drift();
+    assert!(engine.identity_drift_locked(key));
+    f.edit_stored("vm-c-01", |c| c.refreshed_at -= DAY_MS);
+    f.mock.push(200, &answer(2, None));
+    assert_eq!(f.refresh("vm-c-01").await.unwrap()["refreshed"], true);
+    assert!(engine.identity_drift_locked(key));
+    f.sign_in("vm-c-01").await;
+    assert!(!engine.identity_drift_locked(key));
+
+    let switch = |config_version, mode| {
+        let mut config_snapshot = engine.config_snapshot().raw.clone();
+        config_snapshot.credential_health.codex = mode;
+        engine.sync_config(ConfigSyncRequest {
+            config_version,
+            config_snapshot,
+        });
+    };
+    drift();
+    assert!(engine.identity_drift_locked(key));
+    switch(2, CredentialHealthMode::Shadow);
+    assert!(!engine.identity_drift_locked(key));
+    f.sign_in("vm-c-01").await;
+    switch(3, CredentialHealthMode::Enforce);
+    assert!(!engine.identity_drift_locked(key));
 }
 
 #[tokio::test]
@@ -719,7 +808,6 @@ async fn a_refresh_rotates_the_token_and_only_a_dead_grant_asks_for_a_new_sign_i
     f.edit_stored("vm-c-01", |c| c.refreshed_at -= DAY_MS);
     let aged = f.stored("vm-c-01").refreshed_at;
 
-    // No scope and no ID token: both keep their previous value.
     let mut next = answer(2, None);
     next["scope"] = Value::Null;
     next["earliest_refresh_at"] = json!(now_sec() - 10);
@@ -740,7 +828,6 @@ async fn a_refresh_rotates_the_token_and_only_a_dead_grant_asks_for_a_new_sign_i
     assert!(cred.scopes.iter().any(|s| s == SHARING_SCOPE));
     assert!(cred.id_token.is_some());
 
-    // Nothing that is not a structured OAuth refusal ends the grant.
     let file = std::fs::read(f.file("vm-c-01")).unwrap();
     f.mock.push(503, &json!({ "error": "invalid_grant_maybe" }));
     f.mock
@@ -758,7 +845,6 @@ async fn a_refresh_rotates_the_token_and_only_a_dead_grant_asks_for_a_new_sign_i
         let error = &f.vm("vm-c-01")["codex"]["siwc"]["refresh_error"];
         assert_eq!(error, "unavailable");
     }
-    // A success clears the mark, a refusal asks for a new sign-in and keeps the file.
     f.mock.push(200, &answer(3, None));
     f.refresh("vm-c-01").await.unwrap();
     assert_eq!(
@@ -771,7 +857,6 @@ async fn a_refresh_rotates_the_token_and_only_a_dead_grant_asks_for_a_new_sign_i
     let vm = f.vm("vm-c-01");
     assert_eq!(vm["codex"]["siwc"]["refresh_error"], "reauth_required");
     assert_eq!(vm["unschedulable"]["reason"], "no_credential");
-    // The same account signs in again on the same slot.
     f.sign_in("vm-c-01").await;
     assert_eq!(
         f.vm("vm-c-01")["codex"]["siwc"]["refresh_error"],
@@ -811,7 +896,6 @@ async fn concurrent_refreshes_spend_the_token_once() {
     assert_eq!(f.stored("vm-c-01").refresh_token, "secret-rt-2");
 }
 
-/// A closed browser tab drops the request future; the rotated token must still reach the file.
 #[tokio::test]
 async fn a_dropped_request_does_not_lose_the_rotated_token() {
     let f = fixture().await;
@@ -902,7 +986,150 @@ async fn unpaired_codex_logins_and_imports_cannot_overwrite_siwc() {
     }
 }
 
-/// A Codex import that lands between the link and the callback wins; the code is not spent.
+#[tokio::test]
+async fn inference_credential_refreshes_a_near_expiry_token_once() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.edit_stored("vm-c-01", |credential| {
+        credential.expires_at = CpRoutesState::now_ms() + 30_000;
+        credential.earliest_refresh_at = None;
+    });
+    let before = f.mock.token_requests().len();
+    f.mock.push(200, &answer(2, None));
+    let (a, b, c) = tokio::join!(
+        f.siwc.inference_credential("vm-c-01"),
+        f.siwc.inference_credential("vm-c-01"),
+        f.siwc.inference_credential("vm-c-01"),
+    );
+    for result in [a, b, c] {
+        assert_eq!(result.unwrap().access_token, "secret-at-2");
+    }
+    assert_eq!(f.mock.token_requests().len(), before + 1);
+    assert_eq!(f.stored("vm-c-01").refresh_token, "secret-rt-2");
+}
+
+#[tokio::test]
+async fn inference_auth_failure_stops_the_current_siwc_slot() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.siwc
+        .report_inference_status("vm-c-01", StatusCode::UNAUTHORIZED);
+    let vm = f.vm("vm-c-01");
+    assert_eq!(vm["codex"]["siwc"]["refresh_error"], REAUTH_REQUIRED);
+    assert_eq!(vm["unschedulable"]["reason"], "oauth_revoked");
+    match f.siwc.inference_credential("vm-c-01").await {
+        Err(error) => assert_eq!(error, SiwcCredentialError::ReauthRequired),
+        Ok(_) => panic!("reauth-required SIWC slot must not yield a request credential"),
+    }
+}
+
+#[tokio::test]
+async fn inference_auth_failure_keeps_a_dual_credential_slot_schedulable() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    write_codex_accounts(
+        &f.dir,
+        "vm-c-01",
+        &[json!({"access_token":"codex-at", "refresh_token":"codex-rt"})],
+    )
+    .unwrap();
+    f.clear_no_credential_marker("vm-c-01");
+    f.set_test_proxy("vm-c-01");
+
+    f.siwc.report_inference_error(
+        "vm-c-01",
+        StatusCode::UNAUTHORIZED,
+        Some("subscription_sharing_invalid_user"),
+        None,
+    );
+    let vm = f.vm("vm-c-01");
+    assert_eq!(vm["codex"]["siwc"]["enabled"], true);
+    assert_eq!(vm["codex"]["siwc"]["refresh_error"], REAUTH_REQUIRED);
+    assert_eq!(vm["unschedulable"], Value::Null);
+    assert_eq!(vm["schedulable"], true);
+}
+
+#[tokio::test]
+async fn reauthorization_clears_oauth_revoked_but_preserves_siwc_enabled() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.siwc
+        .report_inference_status("vm-c-01", StatusCode::UNAUTHORIZED);
+    let revoked = f.vm("vm-c-01");
+    assert_eq!(revoked["codex"]["siwc"]["enabled"], true);
+    assert_eq!(revoked["unschedulable"]["reason"], "oauth_revoked");
+
+    f.sign_in("vm-c-01").await;
+    let recovered = f.vm("vm-c-01");
+    assert_eq!(recovered["codex"]["siwc"]["enabled"], true);
+    assert_eq!(recovered["codex"]["siwc"]["refresh_error"], Value::Null);
+    assert_eq!(recovered["unschedulable"], Value::Null);
+    assert_eq!(recovered["schedulable"], true);
+}
+
+#[tokio::test]
+async fn reauthorization_clears_user_not_eligible_stop_marker() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.clear_no_credential_marker("vm-c-01");
+    f.set_test_proxy("vm-c-01");
+    f.siwc.report_inference_error(
+        "vm-c-01",
+        StatusCode::FORBIDDEN,
+        Some("subscription_sharing_user_not_eligible"),
+        Some("fixture eligibility"),
+    );
+    let stopped = f.vm("vm-c-01");
+    assert_eq!(
+        stopped["unschedulable"]["reason"],
+        "subscription_sharing_user_not_eligible"
+    );
+
+    f.sign_in("vm-c-01").await;
+    let recovered = f.vm("vm-c-01");
+    assert_eq!(recovered["codex"]["siwc"]["enabled"], true);
+    assert_eq!(recovered["codex"]["siwc"]["refresh_error"], Value::Null);
+    assert_eq!(recovered["unschedulable"], Value::Null);
+    assert_eq!(recovered["schedulable"], true);
+}
+
 #[tokio::test]
 async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let f = fixture().await;
@@ -958,8 +1185,6 @@ async fn the_keep_alive_refreshes_only_what_is_due() {
         f.sign_in(id).await;
     }
     let now = CpRoutesState::now_ms();
-    // 01 is due by a margin that still leaves 02 under 7 days, 03 may not refresh yet, 04 needs a
-    // new sign-in, 05 is due but fails, 06 has no sign-in.
     let age = |id: &str, ms: i64| f.edit_stored(id, |c| c.refreshed_at = now - ms);
     age("vm-c-01", 7 * DAY_MS);
     age("vm-c-02", 7 * DAY_MS - 60_000);
@@ -987,7 +1212,6 @@ async fn the_keep_alive_refreshes_only_what_is_due() {
         assert_eq!(refresh_token(id), "secret-rt-1", "{id}");
     }
 
-    // The next daily pass retries the failed slot and leaves the refreshed one alone.
     f.mock.push(200, &answer(3, None));
     let next_day = now + 1;
     assert_eq!(f.rt.siwc_keepalive(next_day, || false).await, (1, 0));
@@ -1010,8 +1234,9 @@ fn codex_answer(email: &str) -> Value {
 
 impl Fixture {
     async fn pair_link(&self) -> Result<Value, CodexCredError> {
+        let proxy = credential_proxy(&self.vm(SLOT))?.unwrap();
         self.rt
-            .codex_generate_auth_url(SLOT, "", &pair_body())
+            .codex_generate_auth_url(SLOT, &proxy, &pair_body())
             .await
     }
 
@@ -1022,7 +1247,7 @@ impl Fixture {
                 &self.vm(SLOT),
                 session["session_id"].as_str().unwrap(),
                 &callback,
-                "",
+                &credential_proxy(&self.vm(SLOT))?.unwrap(),
                 &pair_body(),
                 "admin",
             )
@@ -1053,11 +1278,11 @@ async fn siwc_requires_the_same_account_and_a_fresh_codex_callback() {
     assert_eq!(std::fs::read(f.file(SLOT)).unwrap(), before);
     assert_eq!(f.vm(SLOT)["unschedulable"]["reason"], "no_credential");
     assert!(!has_codex_credential(&f.dir, &f.vm(SLOT)));
+    assert_eq!(f.vm(SLOT)["codex"]["siwc"]["enabled"], false);
 }
 
 #[tokio::test]
 async fn paired_siwc_dispatch_and_refresh_use_independent_grants() {
-    use gateway_upstream::SiwcProvider;
     let f = fixture().await;
     f.sign_in(SLOT).await;
     let s = f.pair_link().await.unwrap();
@@ -1079,23 +1304,37 @@ async fn paired_siwc_dispatch_and_refresh_use_independent_grants() {
         409
     );
     let vm = gateway_store::parse_vm_runtime_record(&f.dir, &record, &json!({})).unwrap();
-    assert!(vm.use_siwc);
+    assert!(vm.siwc_present && vm.codex_credential_present);
+    assert!(vm.siwc_enabled);
+    assert_eq!(out["vm"]["siwc"]["enabled"], true);
+    assert_eq!(record["codex"]["siwc"]["enabled"], true);
+    f.set_test_proxy(SLOT);
     assert_eq!(
-        f.siwc.authorize(&vm, None).await.unwrap().api_key,
+        f.siwc
+            .inference_credential(SLOT)
+            .await
+            .unwrap()
+            .access_token,
         "secret-at-1"
     );
     f.mock.push(200, &answer(2, None));
-    for _ in 0..2 {
-        let key = f.siwc.authorize(&vm, Some("secret-at-1")).await.unwrap();
-        assert_eq!(key.api_key, "secret-at-2");
-    }
+    let key = f
+        .siwc
+        .force_refresh_inference_credential(SLOT)
+        .await
+        .unwrap();
+    assert_eq!(key.access_token, "secret-at-2");
     let outer = || crate::cp_routes::vm_codex::read_codex_accounts(&f.dir, SLOT)[0].clone();
     assert_eq!(outer()["refresh_token"], "secret-rt-10");
     assert_eq!(f.mock.token_requests().len(), 3);
     f.edit_stored(SLOT, |c| c.expires_at = 0);
     f.mock.push(200, &answer(3, None));
     assert_eq!(
-        f.siwc.authorize(&vm, None).await.unwrap().api_key,
+        f.siwc
+            .inference_credential(SLOT)
+            .await
+            .unwrap()
+            .access_token,
         "secret-at-3"
     );
     f.mock.push(200, &answer(4, None));
@@ -1110,8 +1349,13 @@ async fn paired_siwc_dispatch_and_refresh_use_independent_grants() {
     assert_eq!(f.vm(SLOT)["codex"]["use_siwc"], true);
     assert!(!f.vm(SLOT).to_string().contains("secret-"));
     f.mock.push(400, &json!({"error":"invalid_grant"}));
-    assert!(f.siwc.authorize(&vm, Some("secret-at-4")).await.is_err());
-    assert!(f.siwc.authorize(&vm, None).await.is_err());
+    assert!(
+        f.siwc
+            .force_refresh_inference_credential(SLOT)
+            .await
+            .is_err()
+    );
+    assert!(f.siwc.inference_credential(SLOT).await.is_err());
     assert_eq!(outer()["refresh_token"], "secret-rt-11");
     assert_eq!(
         f.vm(SLOT)["codex"]["siwc"]["refresh_error"],
@@ -1159,14 +1403,36 @@ async fn paired_refresh_keeps_successful_rotations_when_the_other_fails() {
 }
 
 #[tokio::test]
-async fn siwc_refresh_lead_is_bounded_for_short_lived_tokens() {
+async fn legacy_paired_siwc_defaults_on_and_refresh_preserves_manual_off() {
     let f = fixture().await;
     f.sign_in(SLOT).await;
-    let mut cred = f.stored(SLOT);
-    for (lifetime, due) in [(3600, 3300), (240, 120), (45, 30), (15, 15)] {
-        cred.expires_at = cred.refreshed_at + lifetime * 1000;
-        let due = cred.refreshed_at + due * 1000;
-        assert!(!cred.refresh_due(due - 1));
-        assert!(cred.refresh_due(due));
-    }
+    f.set_test_proxy(SLOT);
+    let mut record = f.vm(SLOT);
+    record["codex"]["use_siwc"] = json!(true);
+    record["codex"]["siwc"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enabled");
+    seed_codex_vm(&f.rt, SLOT, record);
+    let runtime =
+        || gateway_store::parse_vm_runtime_record(&f.dir, &f.vm(SLOT), &json!({})).unwrap();
+    assert!(runtime().siwc_enabled);
+    assert!(f.siwc.inference_credential(SLOT).await.is_ok());
+    f.mock.push(200, &answer(2, None));
+    f.siwc.refresh(SLOT).await.unwrap();
+    assert_eq!(f.vm(SLOT)["codex"]["siwc"]["enabled"], true);
+    f.siwc
+        .patch_metadata(SLOT, |current| {
+            let mut next = current.unwrap();
+            next["enabled"] = json!(false);
+            Some(next)
+        })
+        .unwrap();
+    f.mock.push(200, &answer(3, None));
+    f.siwc.refresh(SLOT).await.unwrap();
+    assert!(!runtime().siwc_enabled);
+    assert!(matches!(
+        f.siwc.inference_credential(SLOT).await,
+        Err(SiwcCredentialError::Disabled)
+    ));
 }

@@ -1,12 +1,3 @@
-//! 导入 macOS 特征值 / 导入页选 macOS 的后端契约与实际生效（合成数据）。
-//!
-//! 输入取自 web 端 `specPayload` / `packageImportBody` 产出的请求体（`mac-spec-import*.test.ts`、
-//! `vm-package-card-ui.test.tsx` 断言过的同一份），走后端真实的入库校验、落盘、固定副本、
-//! 建计算机流程；`kin-computer` 换成只记录 argv 的替身（不执行真实二进制）。
-//!
-//! 临时目录：每个用例在系统临时目录下新建一个唯一目录（用例名 + 进程号 + 纳秒），
-//! 只往里写，用例结束（含 panic）时由 [`TempRoot`] 的 `Drop` 整个删除；不碰其他夹具或共享目录。不联网。
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -27,10 +18,6 @@ use vm2_slot::package_import::parse_vm_package;
 
 const NOW: &str = "2026-12-22T00:00:00.000Z";
 
-/// 本用例独占的临时目录，`Drop` 时删除。
-///
-/// 末级目录用 `create_dir`（不是 `create_dir_all`）：同名目录已存在就直接失败，
-/// 保证删除的只会是本用例自己刚建的目录。
 struct TempRoot(PathBuf);
 
 impl TempRoot {
@@ -54,8 +41,6 @@ impl Drop for TempRoot {
     }
 }
 
-/// web 端「导入 macOS 特征值 → 保存」发出的 POST /api/panel/computer-specs 请求体
-/// （与 `mac-spec-import-ui.test.tsx` 断言的完全一致，board_id 为导入后手改的值）。
 fn web_spec_body() -> Value {
     json!({
         "name": "合成 Pro M3",
@@ -81,7 +66,6 @@ fn web_spec_body() -> Value {
     })
 }
 
-/// `kin-computer` 替身：声明支持自定义规格参数，记录 argv，写出最小可用的计算机目录。
 struct RecordingTool {
     runs: Mutex<Vec<Vec<String>>>,
 }
@@ -157,20 +141,63 @@ impl ComputerTool for RecordingTool {
 }
 
 #[test]
-fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
+fn macos_and_linux_specs_are_stored_pinned_and_invoked_with_matching_os() {
     let tmp = TempRoot::new("spec-effect");
     let root_str = tmp.0.to_string_lossy().to_string();
     let env = SlotEnv::empty();
     let store = ComputerSpecStore::new(computer_specs_root(&root_str, &env));
 
-    // 1) macOS / Windows specs are rejected on new creation after 3-OS retirement.
-    let err = store
+    // macOS custom spec stores, pins, and drives kin-computer with --os macos --spec-file.
+    let (mac_doc, mac_dropped) = store
         .create_spec(Some("u-synthetic"), &web_spec_body(), NOW)
-        .unwrap_err();
-    assert_eq!(err.status, 400);
-    assert_eq!(err.path.as_deref(), Some("os"));
+        .expect("后端接受 macOS 自定义规格");
+    assert!(
+        mac_dropped.stripped.is_empty() && mac_dropped.ignored.is_empty(),
+        "{mac_dropped:?}"
+    );
+    assert_eq!(mac_doc["os"], "macos");
+    let mac_id = mac_doc["id"].as_str().unwrap().to_string();
+    let mac_snap = store
+        .pin_for_slot(
+            "vm-a-06",
+            ComputerSource::CustomSpec,
+            &mac_doc,
+            "macos",
+            NOW,
+        )
+        .unwrap();
+    let mac_pinned = store.slot_dir("vm-a-06").unwrap().join("spec.json");
+    let mac_vm = JsObject::new()
+        .with("id", "vm-a-06")
+        .with("platform", "anthropic")
+        .with("computer_os", "macos")
+        .with("target_computer_os", "macos")
+        .with("computer_source", "custom_spec")
+        .with("computer_spec_id", mac_id.as_str())
+        .with("computer_spec_snapshot", from_serde(&mac_snap))
+        .with("runtime", JsObject::new().with("type", "docker"));
+    let tool_mac = RecordingTool::new();
+    let host_env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
+    let ce_mac = ComputerEnv {
+        tool: &tool_mac,
+        random: &SystemRandom,
+        env: &host_env,
+        cpuinfo_path: "/nonexistent/cpuinfo",
+    };
+    let (_, mac_argv) = ensure_slot_computer(
+        &root_str,
+        &JsValue::Object(mac_vm),
+        &SlotComputerOpts::default(),
+        &ce_mac,
+    )
+    .expect("按 macOS 自定义规格建计算机");
+    assert_eq!(arg(&mac_argv, "--os"), Some("macos"), "{mac_argv:?}");
+    assert_eq!(
+        arg(&mac_argv, "--spec-file").map(PathBuf::from),
+        Some(mac_pinned),
+        "{mac_argv:?}"
+    );
 
-    // 2) Linux PC spec is stored, pinned, and drives kin-computer without `--os macos`.
     let linux_spec = json!({
         "name": "合成 PC",
         "os": "linux",
@@ -215,7 +242,6 @@ fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
         .with("computer_spec_snapshot", from_serde(&snap))
         .with("runtime", JsObject::new().with("type", "docker"));
     let tool = RecordingTool::new();
-    let host_env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
     let ce = ComputerEnv {
         tool: &tool,
         random: &SystemRandom,
@@ -239,21 +265,21 @@ fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
 }
 
 #[test]
-fn backend_rejects_non_linux_specs_and_accepts_linux_pc_spec() {
-    for os in ["macos", "windows"] {
-        let mut bad = web_spec_body();
-        bad["os"] = json!(os);
-        let err = sanitize_spec_input(&bad).unwrap_err();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.path.as_deref(), Some("os"));
+fn backend_accepts_3os_specs_and_rejects_unknown_os() {
+    assert_eq!(sanitize_spec_input(&web_spec_body()).unwrap().os, "macos");
+    for os in ["linux", "windows"] {
+        let pc = json!({ "name": "合成 PC", "os": os, "hardware": {
+            "manufacturer": "Synthetic Inc.", "product_name": "Model 1", "cpu_model": "i5-13500",
+            "ram_gb": 16 } });
+        assert_eq!(sanitize_spec_input(&pc).unwrap().os, os);
     }
-    let pc = json!({ "name": "合成 PC", "os": "linux", "hardware": {
-        "manufacturer": "Synthetic Inc.", "product_name": "Model 1", "cpu_model": "i5-13500",
-        "ram_gb": 16 } });
-    assert_eq!(sanitize_spec_input(&pc).unwrap().os, "linux");
+    let mut bad = web_spec_body();
+    bad["os"] = json!("solaris");
+    let err = sanitize_spec_input(&bad).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.path.as_deref(), Some("os"));
 }
 
-/// 导入页发出的包体。
 fn web_package(vm_extra: Value) -> JsValue {
     let mut vm = json!({ "platform": "anthropic" });
     for (k, v) in vm_extra.as_object().unwrap() {
@@ -263,7 +289,7 @@ fn web_package(vm_extra: Value) -> JsValue {
 }
 
 #[test]
-fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
+fn package_import_preserves_3os_and_rejects_unknown_os() {
     let named = |doc: &JsValue| {
         let spec = parse_vm_package(doc, false, true, 0).expect("后端接受导入包");
         (
@@ -277,12 +303,17 @@ fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
                 .map(str::to_string),
         )
     };
-    // 旧包里带的 macos / windows / auto 均透明归一为 linux。
     assert_eq!(
         named(&web_package(
             json!({ "computer_os": "macos", "target_computer_os": "macos" })
         )),
-        (Some("linux".into()), Some("linux".into()))
+        (Some("macos".into()), Some("macos".into()))
+    );
+    assert_eq!(
+        named(&web_package(
+            json!({ "computer_os": "windows", "target_computer_os": "windows" })
+        )),
+        (Some("windows".into()), Some("windows".into()))
     );
     assert_eq!(
         named(&web_package(
@@ -295,7 +326,6 @@ fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
         named(&web_package(json!({ "computer_os": "auto" }))),
         (Some("linux".into()), None)
     );
-    // 无效系统名：校验失败。
     assert!(
         parse_vm_package(
             &web_package(json!({ "computer_os": "solaris" })),

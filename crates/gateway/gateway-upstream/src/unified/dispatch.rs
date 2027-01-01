@@ -1,29 +1,27 @@
-//! Upstream attempt dispatch (API-direct HTTP, UDS/WS/CRAGGemini transport execution).
-
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
     Bytes, CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
     ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
     CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
     DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
-    GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
-    GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
-    HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
-    OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
-    PersonaHideConfig, PlatformBuilder, PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy,
-    ResponsesUpstreamEventDecoder, SelectedSubKey, SlotContext, StatusCode, SystemPromptMode,
-    TargetChannel, UnifiedRawStream, UnifiedRequestContext, UpstreamStreamError, Value,
-    WireProtocol, build_cc_persona_mask_audit, build_unified_outbound_epoch,
-    codex_kernel_options_from_routing, correlation_id, draft_has_video,
-    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, ensure_uuid_v4_installation_id,
-    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
-    flatten_headers_lowercase, normalize_reasoning_effort, outbound_session_mode_from_routing,
-    parse_gemini_endpoint_path, proto_to_ir_cache_ttl, resolve_anthropic_logged_reasoning_effort,
-    resolve_codex_logged_reasoning_effort, resolve_effective_prompt_mask_enabled,
-    resolve_gemini_default_google_search, resolve_gemini_logged_reasoning_effort,
-    resolve_outbound_session_id, resolve_proto_cache_ttl, session_context_discriminator,
-    session_id_for_log, third_party_request_has_zero_cache_signals, uuid_from_seed,
-    vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
+    FlatBlock, GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder,
+    GeminiUpstreamEventDecoder, GoogleAiPlanConfig, GoogleInteractionsBuilder,
+    GoogleInteractionsUpstreamEventDecoder, HeaderMap, Instant, OfficialCcOriginTier,
+    OpenAiApiDirectBuilder, OpenAiApiDirectPayload, OpenAiChatUpstreamEventDecoder,
+    OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound, PersonaHideConfig, PlatformBuilder,
+    PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy, ResponsesUpstreamEventDecoder,
+    SelectedSubKey, SlotContext, StatusCode, SystemPromptMode, TargetChannel, UnifiedRawStream,
+    UnifiedRequestContext, UpstreamStreamError, Value, WireProtocol, build_cc_persona_mask_audit,
+    build_unified_outbound_epoch, codex_kernel_options_from_routing, correlation_id,
+    draft_has_video, eager_tool_streaming_enabled, effective_api_direct_cache_ttl,
+    ensure_uuid_v4_installation_id, extract_session_id_from_anthropic_body,
+    extract_session_id_from_metadata, flatten_headers_lowercase, normalize_reasoning_effort,
+    outbound_session_mode_from_routing, parse_gemini_endpoint_path, proto_to_ir_cache_ttl,
+    resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
+    resolve_effective_prompt_mask_enabled, resolve_gemini_default_google_search,
+    resolve_gemini_logged_reasoning_effort, resolve_outbound_session_id, resolve_proto_cache_ttl,
+    session_context_discriminator, session_id_for_log, third_party_request_has_zero_cache_signals,
+    uuid_from_seed, vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
 use gateway_platform::codex_oauth::CodexKeyScope;
@@ -38,7 +36,240 @@ pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
 }
 
-// Only relay fields actually present on this request. The admission verdict, scheduler
+const SIWC_UNSUPPORTED_FIELDS: [&str; 22] = [
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+    "audio",
+    "video",
+    "computer_use_preview",
+    "file_search",
+    "programmatic_tool_calling",
+    // here so a translation cannot silently change the caller's requested behavior.
+    "max_tokens",
+    "max_completion_tokens",
+];
+
+fn siwc_unsupported_media(draft: &AttemptDraft) -> Option<String> {
+    for item in draft.items() {
+        match &item.block {
+            FlatBlock::Media(media) => match media.kind {
+                gateway_ir::MediaKind::Audio => return Some("input.audio".to_owned()),
+                gateway_ir::MediaKind::Video => return Some("input.video".to_owned()),
+                gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+            },
+            FlatBlock::ToolResult { attachments, .. } => {
+                for media in attachments {
+                    match media.kind {
+                        gateway_ir::MediaKind::Audio => {
+                            return Some("input.audio".to_owned());
+                        }
+                        gateway_ir::MediaKind::Video => {
+                            return Some("input.video".to_owned());
+                        }
+                        gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn siwc_unsupported_tool_type(tool: &Value) -> Option<String> {
+    let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if tool_type == "namespace" {
+        return tool
+            .get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type));
+    }
+    if matches!(tool_type, "function" | "custom" | "web_search")
+        || tool_type.starts_with("web_search_")
+    {
+        return None;
+    }
+    matches!(
+        tool_type,
+        "image_generation"
+            | "file_search"
+            | "code_interpreter"
+            | "computer_use_preview"
+            | "computer_use"
+            | "mcp"
+            | "hosted_mcp"
+            | "tool_search"
+            | "programmatic_tool_calling"
+    )
+    .then(|| format!("tools.{tool_type}"))
+}
+
+fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) -> Option<String> {
+    if let Some(media) = siwc_unsupported_media(draft) {
+        return Some(media);
+    }
+    siwc_request_capability_error(inbound?, false, draft.passthrough().responses_prev_expanded)
+}
+
+fn siwc_input_contains_video(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(siwc_input_contains_video),
+        Value::Object(object) => {
+            object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "input_video" | "video" | "video_url"))
+                || object.contains_key("video_url")
+                || object.values().any(siwc_input_contains_video)
+        }
+        _ => false,
+    }
+}
+
+fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
+    let body = body.as_object()?;
+    SIWC_UNSUPPORTED_FIELDS
+        .iter()
+        .find(|field| body.contains_key(**field))
+        .map(|field| (*field).to_owned())
+        .or_else(|| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type))
+        })
+        .or_else(|| {
+            body.get("input")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        (item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+                            .then(|| {
+                                item.get("tools")
+                                    .and_then(Value::as_array)
+                                    .and_then(|tools| {
+                                        tools.iter().find_map(siwc_unsupported_tool_type)
+                                    })
+                            })
+                            .flatten()
+                    })
+                })
+        })
+        .or_else(|| {
+            body.get("input")
+                .is_some_and(siwc_input_contains_video)
+                .then(|| "input.video".to_owned())
+        })
+}
+
+pub(super) fn siwc_request_requires_ordinary_codex(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> bool {
+    input_audio
+        || (!previous_response_expanded && body.get("previous_response_id").is_some())
+        || siwc_unsupported_body_field(body).is_some()
+}
+
+pub(super) fn siwc_request_capability_error(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> Option<String> {
+    if input_audio {
+        return Some("input.audio".to_owned());
+    }
+    if !previous_response_expanded && body.get("previous_response_id").is_some() {
+        return Some("previous_response_id".to_owned());
+    }
+    siwc_unsupported_body_field(body)
+}
+
+fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
+    if !body.is_object() {
+        return Err("SIWC request must be a JSON object".to_owned());
+    }
+    if let Some(field) = siwc_unsupported_body_field(body) {
+        return Err(format!("siwc_unsupported_capability:{field}"));
+    }
+    let Some(body_object) = body.as_object_mut() else {
+        return Err("SIWC request must be a JSON object".to_owned());
+    };
+    let mut additional_tools = Vec::new();
+    if let Some(tools) = body_object.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            let move_to_additional = matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            );
+            if move_to_additional {
+                additional_tools.push(tool.clone());
+            }
+            !move_to_additional
+        });
+    }
+    if body_object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        body_object.remove("tools");
+    }
+    if let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) {
+        let mut had_additional_tools = false;
+        let mut stable_input =
+            Vec::with_capacity(input.len() + usize::from(!additional_tools.is_empty()));
+        let mut client_additional_tools = Vec::new();
+        for mut item in input.drain(..) {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                had_additional_tools = true;
+                let Some(existing_tools) = item.get("tools").and_then(Value::as_array) else {
+                    return Err("SIWC additional_tools must contain a tools array".to_owned());
+                };
+                client_additional_tools.extend(existing_tools.iter().cloned());
+                continue;
+            }
+            if item.get("role").and_then(Value::as_str) == Some("system") {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("role".to_owned(), Value::String("developer".to_owned()));
+                }
+            }
+            stable_input.push(item);
+        }
+        if had_additional_tools || !additional_tools.is_empty() {
+            client_additional_tools.extend(additional_tools);
+            let insert_at = stable_input
+                .iter()
+                .position(|item| item.get("role").and_then(Value::as_str) != Some("developer"))
+                .unwrap_or(stable_input.len());
+            stable_input.insert(
+                insert_at,
+                serde_json::json!({
+                    "type": "additional_tools",
+                    "tools": client_additional_tools,
+                }),
+            );
+        }
+        *input = stable_input;
+    } else if !additional_tools.is_empty() {
+        return Err("SIWC request input must be an array".to_owned());
+    }
+    Ok(())
+}
+
 // session and the selected account are never sources of client identity.
 fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     for name in [
@@ -73,7 +304,6 @@ fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
             }
             continue;
         }
-        // The builder negotiates beta additions and removes rejected tokens.
         if name == "anthropic-beta" {
             continue;
         }
@@ -88,8 +318,6 @@ fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     }
 }
 
-// The direct builder adds an empty properties map to a bare object schema.
-// Only that addition is neutral. Keep every other tool field and position exact.
 fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
     source.len() == built.len()
         && source.iter().zip(built).all(|(src, dst)| {
@@ -116,8 +344,6 @@ fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
         })
 }
 
-// A typed rebuild loses extension fields and JSON spelling. Reuse the original only
-// when the selected attempt still agrees with the caller on policy-controlled fields.
 fn can_send_caller_json(
     body: &Value,
     draft: &AttemptDraft,
@@ -163,7 +389,6 @@ fn can_send_caller_json(
     {
         return false;
     }
-    // The builder represents string content as a single text block. Compare the
     // actual text so a translation, signature removal or tool repair cannot be undone.
     let Some(messages) = body["messages"].as_array() else {
         return false;
@@ -187,7 +412,6 @@ fn can_send_caller_json(
         return false;
     }
     // Caller mode retains the caller's own billing line, which the generic builder
-    // omits. Keep cache scope removal, breakpoint limits and pinned TTL changes.
     fn cache(blocks: &[Value]) -> impl Iterator<Item = &Value> {
         blocks.iter().filter_map(|b| b.get("cache_control"))
     }
@@ -296,6 +520,7 @@ impl FailoverRunner {
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
+        google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -329,16 +554,12 @@ impl FailoverRunner {
         use gateway_platform::gemini_native::GeminiPromptPayload;
         *gemini_turn_meta = crate::craggemini_client::GeminiTurnDispatchMeta::default();
         codex_http_fallback.begin_attempt();
-        // The upstream can take minutes to send headers. Publish the built request's
-        // identity now, then let the response refine it (notably on Gemini).
         let mut publish_session = |session: Option<&str>| {
             if let (Some(guard), Some(id)) = (inflight.as_deref_mut(), session) {
                 guard.update_phase(|meta| meta.outbound_session_id = Some(CompactString::from(id)));
             }
         };
         let gemini_prompt_audit = |payload| {
-            // Even official clients can receive operator instructions. The audit returns
-            // no mask or deduction for a payload with no retained gateway injection.
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
                 prompt_policy,
@@ -363,8 +584,6 @@ impl FailoverRunner {
             == TargetChannel::GeminiCrag
         {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
-            // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
-            // below the configured value), and video turns get the 2x video weight on top.
             let raw = ctx.raw_body.as_ref();
             let tokens = if !crate::gemini_timeout_scope::needs_token_estimate(raw.len()) {
                 0
@@ -406,9 +625,6 @@ impl FailoverRunner {
 
         match slot_ctx.channel {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
-                // Optional HTTP mock bridge (`KIN_CRAG_MOCK_HTTP_URL` or `vm.dataplane == "http_mock"`)
-                // so `cli-replay serve -strict-anthropic -capture-bodies` captures exact CC `2.1.337` JSON
-                // (including `system[0..3]` via `emit_fixed_system_on_crag: true`) + 22 headers!
                 let http_mock = std::env::var("KIN_CRAG_MOCK_HTTP_URL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -450,8 +666,6 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
-                // #4129: zero-signal third-party `/v1/messages` -> `cache_ttl: "none"`, gated on
-                // the real CRAG slot advertising `request_cache_ttl_none` (older kernels 400 on it).
                 let cache_breakpoints_none = slot_ctx.channel == TargetChannel::CcNativeCrag
                     && http_mock.is_none()
                     && vm_rec.is_some_and(|v| vm_supports_request_cache_ttl_none(self.engine(), v))
@@ -474,9 +688,6 @@ impl FailoverRunner {
                     let env = &mut resolved_sections.environment;
                     let compat = &routing_raw["compatibility"];
                     let env_default = effective_preset_for_sections == "official_full";
-                    // The panel's two switches select slot facts even for a pool preset;
-                    // `official` defaults `persona_env_presets` to `false` (minimal prompt),
-                    // whereas `official_full` defaults to `true`.
                     let master = compat["persona_env_presets"][effective_preset_for_sections]
                         .as_bool()
                         .unwrap_or(env_default);
@@ -627,6 +838,9 @@ impl FailoverRunner {
                         persona_mask: attempt_persona_mask.clone(),
                         codex_kernel_account: None,
                         codex_interrupt_transport: None,
+                        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                        outbound_service_tier: None,
+                        service_tier_trace: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -699,14 +913,6 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
-                // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
-                // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
-                // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
-                // only the CRAG `6.0.7` rolling-compat `crag_*` tail fields this slot's kernel
-                // advertises (`VmRuntimeRecord::crag_body_caps`: none for `wrap` / `cc` / `shm` or
-                // CRAG without `headless_claude_bridge_v1`) directly onto the byte buffer, so
-                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`None`).
-                // The top-level `envelope.prompt_spec` is always kept for `bin/kin-kernel`.
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
@@ -730,6 +936,9 @@ impl FailoverRunner {
                     persona_mask: attempt_persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -875,12 +1084,8 @@ impl FailoverRunner {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("");
-                // Key isolation rewrites the caller's IDs up front; everything below then
-                // treats them exactly like IDs the client had sent itself.
                 let key_scope = CodexKeyScope::from_routing(routing_raw, ctx.api_key.id.as_str());
                 let scoped_caller = key_scope.filter(|_| !raw_codex_caller.is_empty()).map(|s| {
-                    // Without a cache key the parser reports `previous_response_id`, which
-                    // changes every turn; follow the session the client named instead.
                     let named = Some(raw_codex_caller)
                         .filter(|id| is_valid_previous_response_id(id))
                         .and(inbound_val)
@@ -969,9 +1174,6 @@ impl FailoverRunner {
                         })
                 };
                 codex_options.installation_id = Some(codex_install_id);
-                // Leave `client_environment` and `telemetry_runtime` unset here so
-                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
-                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
                 let mut raw_codex_inbound_body = if draft.facts().inbound_proto
                     == WireProtocol::OpenAiResponses
@@ -1001,9 +1203,6 @@ impl FailoverRunner {
                 let mut payload = builder.fill_payload(draft, slot_ctx).map_err(|e| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
                 })?;
-                // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
-                // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
-                // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
                 let force_rebuild_pck = outbound_session_mode == "rebuild"
                     || slot_ctx.slot_switched
                     || slot_ctx.session_purified;
@@ -1043,6 +1242,14 @@ impl FailoverRunner {
                     None,
                 );
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
+                let outbound_service_tier = envelope.body.service_tier.clone();
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1055,6 +1262,9 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
 
                 let default_vm;
@@ -1069,8 +1279,6 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
-                // Checked on what is actually sent, so neither an inbound format nor restored
-                // history can carry a file this key does not own.
                 let codex_file_owner = self
                     .codex_file_registry()
                     .resolve_owner(
@@ -1080,31 +1288,20 @@ impl FailoverRunner {
                     )
                     .await?;
                 let direct_ws_cancel = crate::codex_ws::CancelToken::new();
-                let resp = if crate::codex_uds::use_siwc_for_request(vm, &ctx.headers) {
-                    self.codex_client()
-                        .dispatch_siwc(
-                            vm,
-                            &mut envelope,
-                            codex_response_owner,
-                            codex_file_owner.as_ref(),
-                            fb_timeout,
-                            idle_timeout,
-                        )
-                        .await?
-                } else {
-                    self.codex_client()
-                        .dispatch_responses_in_place(
-                            vm,
-                            &mut envelope,
-                            codex_response_owner,
-                            codex_file_owner.as_ref(),
-                            false,
-                            fb_timeout,
-                            idle_timeout,
-                            Some(direct_ws_cancel.clone()),
-                        )
-                        .await?
-                };
+                let resp = self
+                    .codex_client()
+                    .dispatch_responses_in_place(
+                        vm,
+                        &mut envelope,
+                        codex_response_owner,
+                        codex_file_owner.as_ref(),
+                        false,
+                        fb_timeout,
+                        idle_timeout,
+                        Some(direct_ws_cancel.clone()),
+                        &mut codex_http_fallback.kernel_turn,
+                    )
+                    .await?;
                 attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
@@ -1149,6 +1346,141 @@ impl FailoverRunner {
                     attempt_meta,
                 ))
             }
+            TargetChannel::Siwc => {
+                if let Some(field) = siwc_unsupported_capability(inbound_val, draft) {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(format!(
+                            "siwc_unsupported_capability:{field}"
+                        )),
+                    ));
+                }
+                let provider = self.siwc_provider().ok_or_else(|| GatewayError::Blocked {
+                    http_status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    code: "siwc_unavailable".into(),
+                    message: "SIWC credential provider is unavailable".to_owned(),
+                })?;
+                let credential = match provider.credential(slot_ctx.slot_id.as_str()).await {
+                    Ok(credential) => credential,
+                    Err(error) => {
+                        if matches!(error, crate::siwc::SiwcCredentialError::ReauthRequired) {
+                            provider.report_error(
+                                slot_ctx.slot_id.as_str(),
+                                StatusCode::UNAUTHORIZED,
+                                Some("subscription_sharing_invalid_user"),
+                                None,
+                            );
+                        }
+                        return Err(GatewayError::Blocked {
+                            http_status: error.status().as_u16(),
+                            code: error.code().into(),
+                            message: "SIWC slot is not ready for inference".to_owned(),
+                        });
+                    }
+                };
+                let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(
+                        gateway_platform::codex_oauth::should_keep_responses_instructions(draft),
+                    )
+                    .with_unfit_cache(Arc::clone(self.unfit_cache()));
+                let payload = builder.fill_payload(draft, slot_ctx).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                        error.to_string(),
+                    ))
+                })?;
+                let mut body = serde_json::to_value(&payload).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                        "SIWC request serialization failed: {error}"
+                    )))
+                })?;
+                normalize_siwc_tool_transport(&mut body).map_err(|message| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(message))
+                })?;
+                let Some(body_object) = body.as_object_mut() else {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(
+                            "SIWC request must be a JSON object".to_owned(),
+                        ),
+                    ));
+                };
+                body_object.remove("previous_response_id");
+                body_object.remove("conversation_id");
+                body_object.remove("session_id");
+                body_object.insert("store".to_owned(), Value::Bool(false));
+                body_object.insert("stream".to_owned(), Value::Bool(true));
+                let upstream_model = body_object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                *hop_request_id = Some(ctx.request_id.to_string());
+                let outbound_session_id = draft
+                    .passthrough()
+                    .prompt_cache_key
+                    .as_deref()
+                    .or(draft.facts().session_key.as_deref())
+                    .and_then(|value| session_id_for_log(Some(value)));
+                if let Some(session_id) = outbound_session_id.as_deref() {
+                    publish_session(Some(session_id));
+                }
+                let reasoning_effort =
+                    resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let outbound_service_tier = body
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools: !draft.tools().is_empty(),
+                    outbound_capture: capture_outbound.then(|| DebugOutboundCapture {
+                        body: Some(body.clone()),
+                        body_source: Some("gateway"),
+                        headers: None,
+                        cli_final_headers: None,
+                    }),
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                    codex_kernel_account: None,
+                    codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
+                };
+                let resp = self
+                    .api_direct_client()
+                    .dispatch_siwc_http(
+                        &credential.proxy_url,
+                        &credential.access_token,
+                        upstream_model,
+                        Bytes::from(serde_json::to_vec(&body).map_err(|error| {
+                            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                                "SIWC request serialization failed: {error}"
+                            )))
+                        })?),
+                        fb_timeout,
+                        idle_timeout,
+                    )
+                    .await?;
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::ApiDirect(resp.body),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
+                    attempt_meta,
+                ))
+            }
             TargetChannel::GeminiCrag => {
                 use gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER;
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
@@ -1166,10 +1498,6 @@ impl FailoverRunner {
                 let request_report =
                     !turn_binding.is_some_and(|binding| binding.api_key) && gateway_audit.is_some();
                 let (persona_hide, persona_mask) = gateway_audit.unwrap_or_default();
-                // Internal per-request kernel policy from the live `routing.gemini.pool` (the
-                // inbound `gateway_policy` key is stripped at parse time, so it is never the
-                // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
-                // answers `504 first_byte_timeout` and cancels its turn before the socket drops.
                 let kernel_fb_ms = fb_timeout_ms
                     .saturating_sub(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
                     .max(crate::gemini_timeout_scope::GATEWAY_POLICY_MIN_MS);
@@ -1243,9 +1571,6 @@ impl FailoverRunner {
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
                 {
-                    // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
-                    // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
-                    // cleared tools, and the default compaction prompt.
                     let prefix = outbound
                         .endpoint_path
                         .trim_end_matches("/responses/compact");
@@ -1330,6 +1655,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1388,6 +1716,7 @@ impl FailoverRunner {
                         Some(Duration::from_millis(
                             gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
                         )),
+                        google_submission,
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
@@ -1407,6 +1736,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1511,6 +1843,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let mut resp = self
@@ -1576,6 +1911,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id: session_id_for_log(
@@ -1594,6 +1946,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -1673,6 +2028,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
@@ -1685,6 +2057,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -1758,6 +2133,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -1787,6 +2165,196 @@ impl FailoverRunner {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod siwc_capability_tests {
+    use super::{
+        normalize_siwc_tool_transport, siwc_request_requires_ordinary_codex,
+        siwc_unsupported_body_field,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn rejects_officially_unsupported_siwc_fields_and_hosted_tools() {
+        for field in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "max_tokens",
+            "max_completion_tokens",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({ field: true })),
+                Some(field.to_owned()),
+                "field {field}"
+            );
+        }
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "file_search" }]
+            })),
+            Some("tools.file_search".to_owned())
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "function", "name": "ok" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "custom", "name": "shell" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "namespace", "name": "local", "tools": [] }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "web_search" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "input": [{
+                    "type": "additional_tools",
+                    "tools": [{ "type": "function", "name": "ok" }]
+                }]
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn requires_ordinary_codex_for_video_input_and_unexpanded_previous_response() {
+        let video = json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_video", "video_url": "https://example.test/v.mp4"}]
+            }]
+        });
+        assert!(siwc_request_requires_ordinary_codex(&video, false, false));
+        assert!(siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false,
+            false,
+        ));
+        assert!(!siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn moves_top_level_function_and_custom_tools_into_additional_tools() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "additional_tools", "tools": [{ "type": "function", "name": "existing" }] },
+                { "type": "message", "role": "user", "content": "turn one" },
+                { "type": "message", "role": "user", "content": "turn two" }
+            ],
+            "tools": [
+                { "type": "function", "name": "lookup", "parameters": { "type": "object" } },
+                { "type": "custom", "name": "shell" },
+                { "type": "web_search" }
+            ],
+            "tool_choice": { "type": "function", "name": "lookup" }
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        assert_eq!(body["input"][1]["type"], "additional_tools");
+        assert_eq!(body["input"][1]["tools"][0]["name"], "existing");
+        assert_eq!(body["input"][1]["tools"][1]["name"], "lookup");
+        assert_eq!(body["input"][1]["tools"][2]["name"], "shell");
+        assert_eq!(body["tool_choice"]["name"], "lookup");
+    }
+
+    #[test]
+    fn converts_siwc_system_input_messages_to_developer_messages() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "system", "content": "system context" },
+                { "type": "message", "role": "user", "content": "question" }
+            ]
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["input"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn moves_client_additional_tools_to_the_stable_developer_prefix() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "message", "role": "user", "content": "old turn" },
+                { "type": "additional_tools", "tools": [{ "type": "custom", "name": "client_shell" }] },
+                { "type": "message", "role": "user", "content": "new turn" }
+            ],
+            "tools": [{ "type": "function", "name": "lookup", "parameters": { "type": "object" } }],
+            "tool_choice": { "type": "function", "name": "lookup" }
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[1]["type"], "additional_tools");
+        assert_eq!(input[1]["tools"][0]["name"], "client_shell");
+        assert_eq!(input[1]["tools"][1]["name"], "lookup");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[3]["role"], "user");
+        assert_eq!(
+            body["tool_choice"],
+            json!({ "type": "function", "name": "lookup" })
+        );
+    }
+
+    #[test]
+    fn rejects_only_the_documented_hosted_and_media_tool_types() {
+        for tool_type in [
+            "image_generation",
+            "file_search",
+            "code_interpreter",
+            "computer_use_preview",
+            "mcp",
+            "tool_search",
+            "programmatic_tool_calling",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({
+                    "tools": [{ "type": tool_type }]
+                })),
+                Some(format!("tools.{tool_type}")),
+                "tool type {tool_type}"
+            );
         }
     }
 }

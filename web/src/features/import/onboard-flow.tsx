@@ -49,6 +49,7 @@ import {
 } from '@/features/vm/official-cc-card'
 import { officialCcBootstrapQueryOptions } from '@/features/vm/queries'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
+import { verifyProxy } from './batch-proxy'
 import { ImportProxyStep } from './import-proxy-step'
 
 type Bootstrap = { scheduled?: boolean; reason?: string } | null
@@ -61,7 +62,6 @@ const STEPS = [
   { n: 4, label: '上线' },
 ] as const
 
-/** 该槽能否换票：权威字段优先，回落看有没有绑代理。 */
 function canImportOauth(vm: Vm | null): boolean {
   if (!vm?.id) return false
   if (vm.can_import_credential != null) return !!vm.can_import_credential
@@ -80,8 +80,6 @@ function bootstrapReason(bs: Bootstrap) {
     disabled: '官方初装在路由配置中被关闭',
     already_running: '该槽已有初装任务在跑',
     credential_edit: '本次只改了凭证，未触发初装',
-    // 同名码在「手动初装 400」与「刷新凭证 400」下语义不同，
-    // 这里只解释「导入成功后自动调度被跳过」这一种来源。
     credential_mode_unsupported:
       '此槽为 Setup Token / Console API Key 凭证，官方初装仅支持完整 OAuth',
     mock: '网关处于 mock 模式',
@@ -145,10 +143,6 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
   ]
 }
 
-/**
- * 步骤点。done = 已过，current = 正在做；能回去的步骤是按钮。
- * rail（桌面右栏）竖排带说明，inline（窄屏）横排只留名称。
- */
 function Stepper({
   current,
   natural,
@@ -252,10 +246,6 @@ function Stepper({
   )
 }
 
-/**
- * 流程里的一节。过了的步骤不折叠成看不见：留一行回执，
- * 能回头改出口而不必倒退整个流程。
- */
 function Step({
   n,
   title,
@@ -312,7 +302,6 @@ function Step({
   )
 }
 
-/** 选中的槽在第 1 步缩成的一行：是谁、什么形态、在哪。 */
 function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
   return (
     <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg border px-3 py-2.5'>
@@ -355,8 +344,8 @@ export function OnboardFlow() {
 
   const [source, setSource] = useState<Source>('new')
   const [vmId, setVmId] = useState('')
-  /** 换票成功后钉住的槽：留在本页看初装与开机。 */
   const [pinnedId, setPinnedId] = useState('')
+  const [loginProxy, setLoginProxy] = useState<string>()
   const [backTo, setBackTo] = useState<number | null>(null)
   const [pendingBootstrap, setPendingBootstrap] = useState('')
   const bootSeen = useRef('')
@@ -443,10 +432,18 @@ export function OnboardFlow() {
   })
 
   const start = useMutation({
-    mutationFn: (target: string) =>
-      api(`/api/panel/vms/${encodeURIComponent(target)}/start`, {
-        method: 'POST',
-      }),
+    mutationFn: async (target: string) => {
+      const result = await api<{ allocated_proxy?: { id?: string } }>(
+        `/api/panel/vms/${encodeURIComponent(target)}/start`,
+        {
+          method: 'POST',
+          body: loginProxy
+            ? JSON.stringify({ expected_proxy_id: loginProxy })
+            : undefined,
+        }
+      )
+      if (loginProxy) verifyProxy(loginProxy, result.allocated_proxy?.id)
+    },
     onSuccess: async () => {
       toast.success('已开机')
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
@@ -459,6 +456,7 @@ export function OnboardFlow() {
     setBackTo(null)
     setPinnedId(target)
     if (isCodexVm(vm ?? undefined)) {
+      setLoginProxy(vm?.proxy_id || vm?.proxy?.id)
       setPendingBootstrap('')
       toast.success(ok)
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
@@ -483,6 +481,7 @@ export function OnboardFlow() {
 
   function restart() {
     setPinnedId('')
+    setLoginProxy(undefined)
     setVmId('')
     setBackTo(null)
     setPendingBootstrap('')

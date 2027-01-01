@@ -32,7 +32,6 @@ function formatRestrictionUntil(until: number | null | undefined): string {
 }
 
 export function vmSchedulableProps(vm: Vm) {
-  const pending = pendingCodex(vm)
   const restricted = isRestrictedSchedule(vm)
   const available = availabilityStateOf(vm) === 'available'
   const scheduleState: ScheduleState | undefined = vm.schedule_state
@@ -40,27 +39,20 @@ export function vmSchedulableProps(vm: Vm) {
     vmId: vm.id,
     isGemini: Boolean(vm.gemini),
     disabled:
-      pending ||
+      (pendingCodex(vm) && !vm.siwc?.enabled) ||
       vm.gemini?.auth_state === 'disabled' ||
       vm.gemini?.auth_method === 'api_key',
-    // 二态口径：available（含受限）开关为开；unavailable 中 off/unschedulable 为关。
-    schedulable: pending
-      ? false
-      : available
-        ? true
-        : scheduleState
-          ? scheduleState === 'on'
-          : vm.schedulable !== false,
+    schedulable: available
+      ? true
+      : scheduleState
+        ? scheduleState === 'on'
+        : vm.schedulable !== false,
     scheduleState,
     restricted,
     restrictionLabel: restrictionBadgeText(vm),
     restrictionUntil: restrictionUntilOf(vm),
     restrictionReason: vm.restriction_reason,
-    unschedulableText: pending
-      ? vm.siwc?.refresh_error === 'reauth_required'
-        ? '请先重新授权 SIWC'
-        : '完成 Codex OAuth 后可开启调度'
-      : vm.unschedulable_text || vm.unschedulable_reason || null,
+    unschedulableText: vm.unschedulable_text || vm.unschedulable_reason || null,
   }
 }
 
@@ -88,7 +80,6 @@ export function SchedulableSwitch({
   restrictionReason?: string | null
   unschedulableText?: string | null
   className?: string
-  /** 只读视图不出现开关。列表行从 VmActionsContext 传入；不传时读页面能力。 */
   readOnly?: boolean
 }) {
   const caps = usePanelCapabilities()
@@ -140,7 +131,7 @@ export function SchedulableSwitch({
 
   const untilText = formatRestrictionUntil(restrictionUntil)
   const tooltip = disabled
-    ? (!isGemini && unschedulableText) || '环境已停用，请先在详情中重新授权'
+    ? '环境已停用，请先在详情中重新授权'
     : scheduleState === 'unschedulable' && !checked
       ? `不可调度：${unschedulableText || '错误'}。处理后点击重新开启调度`
       : restricted && checked

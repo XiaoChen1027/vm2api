@@ -1,22 +1,17 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { VmProxySnap } from '@/types/panel-vm'
 import type { LocalProxyLabelOpts } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { meQueryOptions } from '@/features/auth/queries'
+import {
+  vmProxySelection,
+  type AccountProxyOption,
+} from '@/features/proxies/account-proxy'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 import {
-  batchProxyOptionLabel,
-  codexSelectableProxies,
   extractBatchProxyPool,
   PROXY_RANDOM,
   type BatchProxyChoice,
@@ -27,8 +22,8 @@ export type BatchProxyOptionsState = {
   isLoading: boolean
   isError: boolean
   pool: BatchProxyPool
-  selectable: VmProxySnap[]
-  randomEligible: VmProxySnap[]
+  selection: ReturnType<typeof vmProxySelection>
+  randomEligible: AccountProxyOption[]
   randomSeats: number
   labelOpts: LocalProxyLabelOpts
 }
@@ -41,14 +36,26 @@ export function useBatchProxyOptions(): BatchProxyOptionsState {
     enabled: isAdmin,
   })
   const pool = extractBatchProxyPool(px.data)
-  const { selectable, randomEligible, randomSeats } =
-    codexSelectableProxies(pool)
   const labelOpts = useLocalProxyLabelOpts(null)
+  const selection = vmProxySelection(
+    pool.proxies.filter((row) => !pool.degradedPoolIds.has(row.id || '')),
+    pool.poolLimit,
+    {
+      nodeId: null,
+      dedicated: pool.degradedPoolIds,
+      labelOpts,
+    }
+  )
+  const randomEligible = selection.options.filter((p) => p.random)
+  const randomSeats = randomEligible.reduce(
+    (n, p) => n + (p.limit ?? pool.poolLimit) - p.used,
+    0
+  )
   return {
     isLoading: px.isLoading,
     isError: px.isError,
     pool,
-    selectable,
+    selection,
     randomEligible,
     randomSeats,
     labelOpts,
@@ -104,37 +111,21 @@ export function BatchProxySelect({
   ariaLabel?: string
   className?: string
 }) {
-  const known =
-    value === PROXY_RANDOM || state.selectable.some((p) => p.id === value)
   return (
-    <Select
-      value={value}
-      onValueChange={(next) => onChange(next as BatchProxyChoice)}
+    <ProxySelect
+      value={value || PROXY_RANDOM}
+      currentId={value}
+      onChange={onChange}
       disabled={disabled}
-    >
-      <SelectTrigger
-        aria-label={ariaLabel}
-        size='sm'
-        className={className ?? 'w-full min-w-0 sm:w-56'}
-      >
-        <SelectValue placeholder='随机代理' />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={PROXY_RANDOM}>随机代理（自动分散）</SelectItem>
-        {!known ? (
-          <SelectItem value={value}>{value}（已满或不可用）</SelectItem>
-        ) : null}
-        {state.selectable.map((p) => (
-          <SelectItem key={p.id} value={p.id || ''}>
-            {batchProxyOptionLabel(p, state.pool.poolLimit, state.labelOpts)}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+      label={ariaLabel}
+      className={className ?? 'w-full sm:w-56'}
+      choices={state.selection.choices}
+      actions={state.selection.actions}
+      status={state.isLoading ? 'pending' : state.isError ? 'error' : 'success'}
+    />
   )
 }
 
-/** 快捷操作：一键将当前列表里所有账号设为同一项代理（或全部恢复随机）。 */
 export function BatchApplyAllProxyBar({
   state,
   onApplyAll,

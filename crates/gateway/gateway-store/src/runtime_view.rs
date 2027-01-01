@@ -14,6 +14,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -287,10 +288,15 @@ impl RuntimeViewStore {
                                     true
                                 }
                             };
-                        if do_vm {
-                            let _ = s.refresh_vm_runtime_states_from_db().await;
-                        }
-                        if ep_failed {
+                        let vm_failed = do_vm
+                            && match s.refresh_vm_runtime_states_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "vm runtime refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
+                        if ep_failed || vm_failed {
                             drop(s);
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
@@ -491,6 +497,15 @@ impl RuntimeViewStore {
     /// Load `accounts.extra` (`unified.model_denied_until`, `allowed_models`, Gemini group fields)
     /// and `account_runtime.model_states_json` from DB, overlaying them onto in-memory `vms`.
     pub async fn refresh_vm_runtime_states_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_vm_runtime_states().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_vm.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
+    }
+
+    async fn reload_vm_runtime_states(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.vms.len());
         };
@@ -1085,6 +1100,20 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .map(CompactString::from)
     };
+    let codex_credential_present = is_codex
+        && (obj.get("codex").is_some_and(|codex| {
+            codex.get("has_access").and_then(Value::as_bool) == Some(true)
+                || codex.get("has_refresh").and_then(Value::as_bool) == Some(true)
+                || codex
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+                || codex
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+        }) || obj.get("has_token").and_then(Value::as_bool) == Some(true)
+            || obj.get("has_refresh").and_then(Value::as_bool) == Some(true));
 
     let plan_tier = if is_codex {
         // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
@@ -1421,11 +1450,48 @@ pub fn parse_vm_runtime_record(
             .or_else(|| {
                 (has_computer_os || has_raw_os_family).then_some(CompactString::const_new("linux"))
             })
-    } else if is_kvm || has_computer_os || has_raw_os_family {
-        Some(CompactString::const_new("linux"))
     } else {
-        None
+        ["target_computer_os", "computer_os"]
+            .iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_os_family_token)
+            })
+            .or_else(|| {
+                [
+                    obj.get("machine_profile")
+                        .and_then(|m| m.get("os_family"))
+                        .and_then(|v| v.as_str()),
+                    obj.get("fingerprint")
+                        .and_then(|f| f.get("os_family"))
+                        .and_then(|v| v.as_str()),
+                    obj.get("os_family").and_then(|v| v.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(parse_os_family_token)
+            })
+            .or_else(|| {
+                (is_kvm || has_computer_os || has_raw_os_family)
+                    .then_some(CompactString::const_new("linux"))
+            })
     };
+    let siwc = obj.get("codex").and_then(|codex| codex.get("siwc"));
+    let siwc_present = siwc.is_some_and(Value::is_object);
+    let siwc_enabled = vm2_schedcfg::codex::siwc_enabled(val);
+    let siwc_global_enabled = Some(
+        routing
+            .pointer("/codex/siwc/enabled")
+            .and_then(Value::as_bool)
+            != Some(false),
+    );
+    let siwc_available = siwc.map(|metadata| {
+        !matches!(
+            metadata.get("refresh_error").and_then(Value::as_str),
+            Some("reauth_required" | "subscription_sharing_user_not_eligible")
+        )
+    });
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1561,9 +1627,13 @@ pub fn parse_vm_runtime_record(
         kernel_socket,
         worker_token_file,
         credentials_file,
-        use_siwc: is_codex && obj.get("codex").is_some_and(|c| c["use_siwc"] == true),
         account_id,
         plan_tier,
+        siwc_present,
+        siwc_enabled,
+        siwc_global_enabled,
+        codex_credential_present,
+        siwc_available,
         proxy_id,
         proxy_url,
         proxy_ready,
@@ -2040,6 +2110,7 @@ fn synthesize_vm_record_from_overlay(
         dataplane: resolve_vm_dataplane(None, routing),
         kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
+        codex_credential_present: is_codex_platform && overlay.account_id.is_some(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
         ..Default::default()
@@ -2074,23 +2145,26 @@ async fn try_pg_table_columns(
 async fn load_vm_db_overlays_pg(
     pool: &deadpool_postgres::Pool,
 ) -> Result<BTreeMap<CompactString, VmDbRuntimeOverlay>, StoreError> {
-    let client = pool
-        .get()
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let raw_client = tokio::time::timeout_at(deadline, pool.get())
         .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg pool checkout timed out".into()))?
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
+    let client = crate::db::InUse::new(raw_client);
+    let load = async {
+        let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
-                    COALESCE(schedulable, 1), extra
-             FROM accounts
-             WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let account_rows = client
+            .query(
+                "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
+                        COALESCE(schedulable, 1), extra
+                 FROM accounts
+                 WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in account_rows {
             let acc_id: Option<String> = r.get(0);
             let vm_id: String = r.get(1);
             let platform: String = r.get(2);
@@ -2118,18 +2192,17 @@ async fn load_vm_db_overlays_pg(
             ov.schedulable = Some(schedulable != 0);
             merge_extra_json_into_overlay(ov, extra.as_deref());
         }
-    }
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT vm_id, model_states_json
-             FROM account_runtime
-             WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let runtime_rows = client
+            .query(
+                "SELECT vm_id, model_states_json
+                 FROM account_runtime
+                 WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in runtime_rows {
             let vm_id: String = r.get(0);
             let states_raw: Option<String> = r.get(1);
             let vm_key = CompactString::from(vm_id.trim());
@@ -2151,20 +2224,19 @@ async fn load_vm_db_overlays_pg(
                 ov.model_states.insert(k, st);
             }
         }
-    }
 
-    let vm_cols = pg_table_columns(&client, "vms").await;
-    if vm_cols.contains("prompt_mask_override") {
-        if let Ok(rows) = client
-            .query(
-                "SELECT id, prompt_mask_override
-                 FROM vms
-                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
-                &[],
-            )
-            .await
-        {
-            for r in rows {
+        let vm_cols = try_pg_table_columns(&client, "vms").await?;
+        if vm_cols.contains("prompt_mask_override") {
+            let vm_rows = client
+                .query(
+                    "SELECT id, prompt_mask_override
+                     FROM vms
+                     WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                    &[],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            for r in vm_rows {
                 let vm_id: String = r.get(0);
                 let raw_mask: Option<String> = r.get(1);
                 let vm_key = CompactString::from(vm_id.trim());
@@ -2181,9 +2253,15 @@ async fn load_vm_db_overlays_pg(
                 }
             }
         }
-    }
 
-    Ok(out)
+        Ok::<_, StoreError>(out)
+    };
+
+    let res = tokio::time::timeout_at(deadline, load)
+        .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg query timed out".into()))?;
+    let _ = client.release();
+    res
 }
 
 pub(crate) async fn persist_api_endpoint_key_cooldown(
@@ -2695,15 +2773,25 @@ mod tests {
             ),
         ] {
             let rec = parse(raw);
-            assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
-            assert_eq!(
-                rec.slot_work_root.as_deref(),
-                Some("/home/macdev/work"),
-                "{label}"
-            );
+            let want_os = if label.contains("macos") {
+                "darwin"
+            } else if label.contains("win32") {
+                "win32"
+            } else {
+                "linux"
+            };
+            let want_work = if want_os == "darwin" {
+                "/Users/macdev/work"
+            } else if want_os == "win32" {
+                r"C:\Users\macdev\work"
+            } else {
+                "/home/macdev/work"
+            };
+            assert_eq!(rec.slot_os_family.as_deref(), Some(want_os), "{label}");
+            assert_eq!(rec.slot_work_root.as_deref(), Some(want_work), "{label}");
         }
 
-        // Legacy non-Linux `work_root` with no username is discarded (`None`), never forwarded.
+        // Non-Linux `work_root` aligned to its OS family is preserved.
         let mac_no_user = parse(json!({
             "id": "vm-docker-mac-nouser",
             "runtime": { "type": "docker" },
@@ -2712,8 +2800,11 @@ mod tests {
                 "work_root": "/Users/ghost/work"
             }
         }));
-        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(mac_no_user.slot_work_root, None);
+        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            mac_no_user.slot_work_root.as_deref(),
+            Some("/Users/ghost/work")
+        );
 
         let win_no_user = parse(json!({
             "id": "vm-docker-win-nouser",
@@ -2723,8 +2814,11 @@ mod tests {
                 "work_root": r"C:\Users\ghost\work"
             }
         }));
-        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(win_no_user.slot_work_root, None);
+        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            win_no_user.slot_work_root.as_deref(),
+            Some(r"C:\Users\ghost\work")
+        );
 
         let plain_linux = parse(json!({
             "id": "vm-4806-linux",

@@ -356,6 +356,65 @@ fn fable_plan_gate_uses_verified_seats_and_allows_explicit_promotion() {
 }
 
 #[tokio::test]
+async fn codex_pool_quota_balanced_overrides_default_for_new_sessions_only() {
+    let routing = json!({"pool": {"strategy": "balanced"}});
+    let mut pool = db_pool_row(
+        "db-quota",
+        "openai",
+        Some("quota_balanced"),
+        &[("codex_vm", "codex-hi"), ("codex_vm", "codex-lo")],
+        &routing,
+    );
+    pool["unbound_idle_first_window_seconds"] = json!(0);
+    let input = build_input(1, routing, vec![pool], now_ms());
+    let snapshot = build_config_snapshot(&input).config_snapshot().unwrap();
+    assert_eq!(
+        pool_strategy(&snapshot, "__virtual_codex__"),
+        IntraTierStrategy::Balanced
+    );
+    assert_eq!(
+        json!(pool_strategy(&snapshot, "db-quota")),
+        "quota_balanced"
+    );
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "quota".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let turn = |session, request| {
+        acquire_commit_release(
+            &engine,
+            "db-quota",
+            ModelFamily::Openai,
+            "gpt-6",
+            session,
+            None,
+            request,
+        )
+    };
+    let (first, _) = turn("s1", "r1").await;
+    assert_eq!(first, "codex_vm:codex-hi");
+    let mut batch = telemetry_with_headroom(0., 0., 75., 10., 0., 0.);
+    batch.source = TelemetrySource::DataPlane;
+    engine.update_telemetry_from(TelemetrySource::DataPlane, batch);
+    let (kept, exp) = turn("s1", "r2").await;
+    assert_eq!(kept, first);
+    assert_eq!(
+        exp.affinity.why,
+        Some(scheduler_proto::AffinityWhy::SessionHit)
+    );
+    let (next, exp) = turn("s2", "r3").await;
+    assert_eq!(next, "codex_vm:codex-lo");
+    assert_eq!(
+        exp.order.iter().map(|c| c.sub_weight).collect::<Vec<_>>(),
+        [8, 2]
+    );
+}
+
+#[tokio::test]
 async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_scheduler_engine() {
     let dir = std::env::temp_dir().join(format!("vm2-sched-modes-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -414,7 +473,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     let t0 = now_ms();
     let engine = SchedulerEngine::new(EngineOptions::default());
 
-    // Phase A: all three vendors start balanced.
     let input1 = build_input(1, (*rt.current()).clone(), db_pools.clone(), t0);
     let out1 = build_config_snapshot(&input1);
     assert_eq!(drift::detect(&out1, &input1, false), None);
@@ -438,8 +496,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         IntraTierStrategy::Ordered
     );
 
-    // In Phases A & B, *-lo has much higher headroom (95%) than *-hi (50%) so tests prove
-    // Balanced (3:1 SWRR), Fill (weight packing), and CacheFirst (L2 sticky) are not preempted by headroom.
     let phase_ab_telemetry = || telemetry_with_headroom(50.0, 5.0, 50.0, 5.0, 50.0, 5.0);
 
     let boot = engine.bootstrap(BootstrapRequest {
@@ -495,7 +551,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert_eq!(gem_counts.get("gemini_env:gem-hi").copied().unwrap_or(0), 3);
     assert_eq!(gem_counts.get("gemini_env:gem-lo").copied().unwrap_or(0), 1);
 
-    // Phase B: change the three independent defaults.
     rt.put(json!({
         "vendors": {
             "anthropic": { "scheduler": { "strategy": "fill" } },
@@ -544,7 +599,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
     assert!(sync2.ok && sync2.applied);
     engine.update_telemetry_from(TelemetrySource::ControlPlane, phase_ab_telemetry());
 
-    // Under Fill, sequential sessions on Claude & Gemini always pack *-hi (sub_weight 30).
     for i in 0..4 {
         let (c_nk, c_exp) = acquire_commit_release(
             &engine,
@@ -577,7 +631,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         );
     }
 
-    // Under Codex CacheFirst, mach-oai-1 sticks to codex-hi even while codex-hi holds an active lease.
     let (home, _) = acquire_commit_release(
         &engine,
         "__virtual_codex__",
@@ -621,7 +674,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
             .ok
     );
 
-    // Same machine still sticks to codex-hi instead of shifting to idle codex-lo.
     let (second_same_mach, _) = acquire_commit_release(
         &engine,
         "__virtual_codex__",
@@ -644,7 +696,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
             .ok
     );
 
-    // Phase C: OpenAI remains cache_first while the other two vendors change.
     rt.put(json!({
         "vendors": {
             "anthropic": { "scheduler": { "strategy": "cache_first" } },
@@ -682,22 +733,17 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         config_snapshot: snap3,
     });
     assert!(sync3.ok && sync3.applied);
-    // In Phase C, give claude-hi higher headroom (95%) than claude-lo (55%) so idle-first proves it
-    // prefers idle claude-lo even against claude-hi's higher headroom, while Gemini stays 50% vs 95%.
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         telemetry_with_headroom(5.0, 45.0, 50.0, 5.0, 50.0, 5.0),
     );
 
-    // Phases A and B left recent sessions on both accounts. Start clean, so that avoiding
-    // the one the foreign session uses is the only reason to pick claude-lo below.
     for node in ["claude_vm:claude-hi", "claude_vm:claude-lo"] {
         engine.delete_sticky(&scheduler_proto::StickyQuery {
             node_key: Some(node.into()),
             ..Default::default()
         });
     }
-    // Foreign session binds claude-hi within the 300s idle-first window -> new machine prefers idle claude-lo.
     let (foreign, _) = acquire_commit_release(
         &engine,
         "db-claude",
@@ -725,9 +771,6 @@ async fn routing_modes_propagate_from_config_through_schedcfg_and_drive_schedule
         "unbound_exp={unbound_exp:?}"
     );
 
-    // Reverting Gemini from Fill -> explicit Balanced override shares new sessions by
-    // sub_weight (30:10) despite the headroom gap. The idle sessions Fill left on gem-hi are no
-    // load, so gem-lo has nothing to catch up on: six picks are hi, lo, hi, hi, hi, lo.
     let mut gem_c_counts: HashMap<String, usize> = HashMap::new();
     for i in 0..6 {
         let (nk, _) = acquire_commit_release(

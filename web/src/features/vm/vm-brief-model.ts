@@ -41,11 +41,9 @@ import {
 } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
-/** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
   /^(oauth_|no_credential$|credential_|organization_disabled$|account_missing$|account_disabled$)/
 
-/** 换票解决不了的不可用原因。 */
 const SERVICE_FAULTS: ReadonlySet<string> = new Set([
   'offline',
   'proxy_not_ready',
@@ -53,10 +51,6 @@ const SERVICE_FAULTS: ReadonlySet<string> = new Set([
   'hard_fault_cooldown',
 ])
 
-/**
- * 不可用，但凭证没坏：代理、启动、许可、待确认等，去「恢复服务」诊断。
- * Gemini 环境没有恢复服务，修复都在环境弹窗和重新授权里。
- */
 export function needsServiceFix(vm: Vm): boolean {
   if (vm.gemini) return false
   if (vm.schedule_state === 'unschedulable') {
@@ -71,12 +65,9 @@ export function needsServiceFix(vm: Vm): boolean {
   )
 }
 
-// ---------- 剩余额度 ----------
-
 export type QuotaReading = {
   key: string
   label: string
-  /** 剩余百分比；没有可信读数时为 null，界面写 `note`，不画进度条。 */
   left: number | null
   note: string | null
   reset: unknown
@@ -91,7 +82,6 @@ export type SlotQuota =
       detail: string
     }
 
-/** 后端给的是已用，界面统一写剩余；换算只在这里做一次。 */
 export function quotaReading(w: WindowReadout): QuotaReading {
   const left = w.note == null && w.pct != null ? leftPct(w.pct) : null
   return {
@@ -176,17 +166,14 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
   }
 }
 
-/** 距离某个时刻还有多久；满一天就不写分钟。 */
 export function shortWait(at: unknown, now: number): string | null {
   return resetCountdown(at, now)?.replace(/^(\d+d)(\d+h)\d+m$/, '$1$2') ?? null
 }
 
-/** 剩余额度的色档：平时中性，≤20% 提醒，≤5% 告急。 */
 export function quotaLevel(left: number): 'out' | 'low' | undefined {
   return left <= 5 ? 'out' : left <= 20 ? 'low' : undefined
 }
 
-/** 额度条的色档，按实际用量分四段；后两段和数字的提醒色同一条线。 */
 export type UsageLevel = 'rich' | 'fair' | 'low' | 'out'
 export const USAGE_LEVELS: readonly [UsageLevel, string][] = [
   ['rich', '已用不到 40%'],
@@ -199,7 +186,6 @@ export function usageLevel(left: number): UsageLevel {
   return quotaLevel(left) ?? (left > 60 ? 'rich' : 'fair')
 }
 
-/** 7 天窗口还剩多少时间（百分比）；没有可信的重置时间时为 null。 */
 export function weekTimeLeft(reset: unknown, now: number): number | null {
   const { elapsedPct } = windowTiming(
     { key: '7d', label: '7D', pct: null, note: null, reset },
@@ -208,7 +194,6 @@ export function weekTimeLeft(reset: unknown, now: number): number | null {
   return elapsedPct == null ? null : 100 - elapsedPct
 }
 
-/** 额度条的悬停说明：剩余、已用、重置，7D 再说明用得比时间快还是慢。没有读数时不写。 */
 export function quotaTip(item: QuotaReading, now: number): string | undefined {
   const { key, label, left, reset } = item
   if (left == null) return undefined
@@ -227,9 +212,6 @@ export function quotaTip(item: QuotaReading, now: number): string | undefined {
     .join('\n')
 }
 
-// ---------- 状态原因 ----------
-
-/** 占位、在途或会话满了：释放后自动恢复，清冷却没有用。 */
 const OCCUPIED: ReadonlySet<string> = new Set([
   'seats',
   'concurrency',
@@ -239,7 +221,6 @@ const OCCUPIED: ReadonlySet<string> = new Set([
   'concurrency_full',
   'sessions_full',
 ])
-/** 排班或限额：到点自动恢复。 */
 const WAITING: ReadonlySet<string> = new Set([
   'rest',
   'rpm',
@@ -249,12 +230,10 @@ const WAITING: ReadonlySet<string> = new Set([
 
 function isOccupied(vm: Vm): boolean {
   if (OCCUPIED.has(poolStatus(vm).key)) return true
-  // Gemini 的状态不区分「在途已满」和冷却，要看后端给的原因。
   const reasons = vm.gemini ? (vm.restrict_reasons ?? []) : []
   return reasons.length > 0 && reasons.every((reason) => OCCUPIED.has(reason))
 }
 
-/** 受限只因为模型降智：调度侧没有别的限制原因。 */
 export function degradationOnly(vm: Vm): boolean {
   if (!openAiDegradedState(vm) || siwcTone(vm)) return false
   if (!isRestrictedSchedule(vm)) return true
@@ -265,10 +244,6 @@ export function degradationOnly(vm: Vm): boolean {
   )
 }
 
-/**
- * 现在的状态只由降智受限造成：受限徽章已经说清楚，不用再写一遍原因。
- * 降智未受限仍要写「仍在接单」，不能藏。
- */
 export function degradationSaysItAll(vm: Vm): boolean {
   return (
     !vm.warmup &&
@@ -277,7 +252,6 @@ export function degradationSaysItAll(vm: Vm): boolean {
   )
 }
 
-/** 一句中文说明这台槽为什么是现在的状态。预热期间不管什么状态都带上预热进度。 */
 export function slotReason(vm: Vm, now: number): string {
   const siwc = siwcTone(vm)
   const reason = siwc?.text ?? stateReason(vm, now)
@@ -349,8 +323,6 @@ function stateReason(vm: Vm, now: number): string {
   return '正常'
 }
 
-// ---------- 主按钮 ----------
-
 export type SlotAction =
   | { kind: 'switch' }
   | { kind: 'link'; label: string; url: string }
@@ -359,7 +331,6 @@ export type SlotAction =
       label: string
     }
 
-/** 这台槽眼下最该做的一步；没有就放调度开关。权限由界面判断。 */
 export function slotAction(vm: Vm): SlotAction {
   if (vm.use_siwc && siwcTone(vm)) {
     return {
@@ -415,10 +386,6 @@ export function slotAction(vm: Vm): SlotAction {
   return { kind: 'switch' }
 }
 
-/**
- * 当前角色做不了的那一步退回调度开关，不给点了没反应的按钮。
- * 只读视图一律退回，开关自己也不会出现。
- */
 export function allowedAction(
   vm: Vm,
   perms: Pick<VmPerms, 'credential' | 'power'>,
@@ -432,19 +399,12 @@ export function allowedAction(
   return denied ? { kind: 'switch' } : action
 }
 
-// ---------- 分组 ----------
-
 export type SlotGroup = {
   state: VmListState
   vms: Vm[]
-  /** 组里需要人处理的台数。 */
   attention: number
 }
 
-/**
- * 按状态分组，组内保持传入的顺序。「需关注置顶」把受限和不可用提到正常前面；
- * 不可用组里，要人处理的排在手动关闭的前面。
- */
 export function groupSlots(vms: Vm[], pinAttention: boolean): SlotGroup[] {
   const order: VmListState[] = pinAttention
     ? ['restricted', 'unavailable', 'normal']
@@ -468,9 +428,6 @@ export function groupSlots(vms: Vm[], pinAttention: boolean): SlotGroup[] {
   })
 }
 
-// ---------- 整队汇总 ----------
-
-/** 某个窗口的剩余百分比；不可读、未探测、待刷新都返回 null，不参与平均。 */
 export function windowLeft(
   vm: Vm,
   key: '5h' | '7d' | 'fable',
@@ -491,11 +448,8 @@ export function average(values: ReadonlyArray<number | null>): number | null {
 export type FleetSummary = {
   total: number
   counts: Record<VmListState, number>
-  /** 不可用里要人处理的台数，不含手动关闭。 */
   broken: number
-  /** 逐时段相加的请求；一台都没有数据时为 null。 */
   health: HealthBucket[] | null
-  /** 今日费用；一台都没有数据时为 null。 */
   cost: number | null
   requesting: number
   queued: number

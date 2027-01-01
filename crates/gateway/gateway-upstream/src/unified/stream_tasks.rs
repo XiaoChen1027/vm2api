@@ -26,8 +26,9 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, stop_reason_denies_tool_continuation,
-    target_channel_via, tool_continuation_session_scope, valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, refusal_recovery_grace, session_id_for_log,
+    stop_reason_denies_tool_continuation, target_channel_via, tool_continuation_session_scope,
+    valid_utf8_prefix_len,
 };
 
 fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
@@ -52,26 +53,33 @@ fn collect_claude_stream_tool_use_ids(
     events: &[FlatStreamEvent],
     id_map: &AttemptIdMap,
     out: &mut Vec<String>,
+    open_tool_indices: &mut BTreeSet<u32>,
 ) {
     if !matches!(
         target_channel,
         TargetChannel::CcNativeCrag
             | TargetChannel::CcNativeShm
             | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-    ) || out.len() >= 64
-    {
+    ) {
         return;
     }
     for ev in events {
-        if out.len() >= 64 {
-            break;
-        }
-        if let FlatStreamEvent::ToolCallStart { call_id, .. } = ev {
-            let restored = restore_claude_client_tool_use_id(id_map, call_id);
-            let client_id = restored.trim();
-            if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
-                out.push(client_id.to_owned());
+        match ev {
+            FlatStreamEvent::ToolCallStart { index, call_id, .. } => {
+                open_tool_indices.insert(*index);
+                if out.len() >= 64 {
+                    continue;
+                }
+                let restored = restore_claude_client_tool_use_id(id_map, call_id);
+                let client_id = restored.trim();
+                if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
+                    out.push(client_id.to_owned());
+                }
             }
+            FlatStreamEvent::ToolCallEnd { index, .. } => {
+                open_tool_indices.remove(index);
+            }
+            _ => {}
         }
     }
 }
@@ -177,6 +185,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) delivery_mode: SseMode,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
     pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
     pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
@@ -187,6 +196,9 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
     pub(super) req_service_tier_clone: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) raw_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) resp_headers_for_debug: HeaderMap,
     pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
@@ -252,6 +264,7 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         delivery_mode,
         quota_hdrs,
         pending_read,
+        pending_context_baseline,
         raw_persona_hide,
         guard_400,
         pre_dispatch_gate,
@@ -262,6 +275,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         slot_id_str,
         outbound_epoch_str,
         req_service_tier_clone,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         mut raw_outbound_capture,
         resp_headers_for_debug,
         auth_store,
@@ -368,6 +384,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                                 fast_mode: effective_fast_mode,
                                 service_tier: cancel_eff_tier,
                                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                                service_tier_policy,
+                                outbound_service_tier: outbound_service_tier.as_deref(),
+                                service_tier_trace: service_tier_trace.as_ref(),
                             }),
                         ) {
                             let _ = auth_store
@@ -423,6 +442,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         fast_mode: effective_fast_mode,
                         service_tier: cancel_eff_tier,
                         upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                        service_tier_policy,
+                        outbound_service_tier: outbound_service_tier.as_deref(),
+                        service_tier_trace: service_tier_trace.as_ref(),
                     }),
                 ) {
                     let _ = auth_store
@@ -490,6 +512,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             fast_mode: effective_fast_mode,
                             service_tier: cancel_eff_tier,
                             upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                            service_tier_policy,
+                            outbound_service_tier: outbound_service_tier.as_deref(),
+                            service_tier_trace: service_tier_trace.as_ref(),
                         }),
                     ) {
                         let _ = auth_store
@@ -606,10 +631,30 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
         if outcome.as_ref().is_some_and(|o| o.terminal_verified)
             && let Some(ticket) = history
         {
             ticket.commit(raw_history_usage);
+        }
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ctx_base) = pending_context_baseline
+        {
+            let has_multi_iter = outcome.as_ref().is_some_and(|o| {
+                o.web_search_requests > 0
+                    || o.usage_iterations.as_ref().is_some_and(|i| !i.is_empty())
+            }) || telemetry.observed_extra_billing.web_search_requests > 0
+                || !telemetry.observed_extra_billing.advisor_usage.is_empty();
+            if let Some(obs) = ctx_base.commit(
+                raw_history_usage,
+                outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                has_multi_iter,
+                history_restored,
+            ) {
+                stream_diagnostics
+                    .error_details
+                    .insert("context_limit_observe".into(), obs);
+            }
         }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
@@ -686,6 +731,13 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),
             cont_scope.as_deref(),
+            refusal_recovery_grace(
+                outcome
+                    .as_ref()
+                    .and_then(|o| o.stop_details_category.as_deref())
+                    .or(extra_billing.stop_details_category.as_deref()),
+                outcome.as_ref().is_some_and(|o| o.has_incomplete_tool_use),
+            ),
             blocked_ids,
         );
     }
@@ -787,6 +839,9 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             error_code,
             error_message,
             upstream_service_tier: raw_upstream_service_tier,
+            service_tier_policy,
+            outbound_service_tier,
+            service_tier_trace,
             log_cfg,
             outbound_capture: raw_outbound_capture,
             response_capture,
@@ -862,6 +917,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) base_items: Vec<FlatItem>,
     pub(super) base_custom_call_ids: BTreeSet<String>,
     pub(super) stream_custom_tool_names: BTreeSet<String>,
@@ -882,6 +938,9 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) outbound_epoch_str: String,
     pub(super) initial_upstream_service_tier: Option<String>,
     pub(super) req_service_tier_conv: Option<String>,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) stream_session_id_for_cont: String,
     pub(super) stream_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) stream_has_trailing_tool_results: bool,
@@ -1261,6 +1320,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut framer,
         mut utf8_rem,
         pending_read,
+        pending_context_baseline,
         base_items,
         base_custom_call_ids,
         stream_custom_tool_names,
@@ -1281,6 +1341,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         outbound_epoch_str,
         initial_upstream_service_tier,
         req_service_tier_conv,
+        service_tier_policy,
+        outbound_service_tier,
+        service_tier_trace,
         stream_session_id_for_cont,
         stream_continuation_binding,
         stream_has_trailing_tool_results,
@@ -1363,6 +1426,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 fast_mode: effective_fast_mode,
                 service_tier: eff_tier,
                 upstream_service_tier: up_tier,
+                service_tier_policy,
+                outbound_service_tier: outbound_service_tier.as_deref(),
+                service_tier_trace: service_tier_trace.as_ref(),
             }),
         )
     };
@@ -1401,12 +1467,14 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut hop_first_token_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
     let mut observed_claude_tool_use_ids: Vec<String> = Vec::new();
+    let mut open_claude_tool_indices: BTreeSet<u32> = BTreeSet::new();
 
     collect_claude_stream_tool_use_ids(
         target_channel,
         &initial_events,
         &id_map,
         &mut observed_claude_tool_use_ids,
+        &mut open_claude_tool_indices,
     );
     observe_stream_events_for_log(
         &initial_events,
@@ -1558,8 +1626,10 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         loop {
             // A Codex turn can end in the initial batch or a later chunk. Waiting for
             // transport EOF after its terminal event delays logging and lease release.
-            if target_channel == TargetChannel::CodexOAuth
-                && (decoder.responses_has_emitted_stop() || saw_error_event)
+            if matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && (decoder.responses_has_emitted_stop() || saw_error_event)
             {
                 break;
             }
@@ -1735,6 +1805,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &raw_evs,
                         &id_map,
                         &mut observed_claude_tool_use_ids,
+                        &mut open_claude_tool_indices,
                     );
                     observe_stream_events_for_log(
                         &raw_evs,
@@ -2002,6 +2073,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &tail_evs,
             &id_map,
             &mut observed_claude_tool_use_ids,
+            &mut open_claude_tool_indices,
         );
         observe_stream_events_for_log(
             &tail_evs,
@@ -2099,6 +2171,27 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         None
     };
+    let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
+    if !truncated
+        && !saw_error_event
+        && !limiter_triggered
+        && let Some(ctx_base) = pending_context_baseline
+    {
+        let resp_id = collected_opt
+            .as_ref()
+            .map(|c| c.message_id.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(obs) = ctx_base.commit(
+            raw_history_usage,
+            resp_id,
+            extra_billing.web_search_requests > 0 || !extra_billing.advisor_usage.is_empty(),
+            history_restored,
+        ) {
+            stream_diagnostics
+                .error_details
+                .insert("context_limit_observe".into(), obs);
+        }
+    }
     // Recorded before the client sees the error event: its own retry can arrive right after.
     let mut codex_stall_cooldown_sec = None;
     if target_channel == TargetChannel::CodexOAuth
@@ -2360,6 +2453,29 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::Siwc
+            && let Some(error) = stream_error.as_ref()
+            && matches!(
+                error.code.as_str(),
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        {
+            let (http_status, error_class, retry_after_sec) =
+                if error.code == "subscription_sharing_usage_limit_exceeded" {
+                    (429, ErrorClass::QuotaExhausted, None)
+                } else {
+                    (503, ErrorClass::Server5xx, Some(1))
+                };
+            FailureReport {
+                http_status,
+                error_class,
+                error_message: Some(error.message.clone()),
+                retry_after_sec,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
         } else if target_channel == TargetChannel::CodexOAuth
             && let Some(error) = stream_error
             && (matches!(error.status, 400 | 413 | 415 | 422)
@@ -2447,6 +2563,19 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .map(str::to_owned)
                 .or_else(|| Some("refusal".to_owned())),
         )
+    } else if target_channel == TargetChannel::Siwc
+        && matches!(
+            stream_error_code.as_deref(),
+            Some(
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        )
+    {
+        (
+            "incomplete",
+            stream_error_code.as_deref().map(str::to_owned),
+        )
     } else {
         committed_stream_log_outcome(
             truncated || saw_error_event,
@@ -2478,6 +2607,13 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),
             cont_scope.as_deref(),
+            refusal_recovery_grace(
+                decoder
+                    .stop_details_category()
+                    .as_deref()
+                    .or(extra_billing.stop_details_category.as_deref()),
+                !open_claude_tool_indices.is_empty(),
+            ),
             observed_claude_tool_use_ids,
         );
     }
@@ -2552,6 +2688,9 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         .responses_tier()
                         .map(|s| s.to_string())
                         .or(final_upstream_service_tier),
+                    service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                     log_cfg,
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,
@@ -2596,7 +2735,7 @@ fn is_codex_responses_stream(
     headers: &HeaderMap,
 ) -> bool {
     use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
-    channel == TargetChannel::CodexOAuth
+    matches!(channel, TargetChannel::CodexOAuth | TargetChannel::Siwc)
         && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
         && headers
             .get(http::header::USER_AGENT)

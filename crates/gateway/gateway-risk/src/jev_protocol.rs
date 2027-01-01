@@ -1,10 +1,3 @@
-//! Remote JEV (`/v1/systemone`) wire protocol contract and
-//! transport-agnostic classifier (`RemoteHttpJevClassifier`).
-//!
-//! Zero external HTTP client dependencies: Wave 3 `gateway-bin` implements the single-method
-//! [`JevHttpTransport`] trait over `reqwest::Client` in ~10 lines and swaps it into
-//! [`crate::pre_dispatch::UnifiedPreDispatchGate::with_classifier`] in place of `NoopJevClassifier`.
-
 use crate::error::RiskError;
 use crate::pre_dispatch::{JevClassification, JevClassifier};
 use async_trait::async_trait;
@@ -18,30 +11,26 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use vm2_review::jev::config::{
-    SAFE_JEV_DEFAULT_MODEL, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_url,
-    is_safe_jev_verdict_url, is_typesafe_base, is_typesafe_key_line, target_matches_provider,
-    timeout_limit,
+    SAFE_JEV_CONSENT_VERSION, SAFE_JEV_DEFAULT_BASE_URL, SAFE_JEV_DEFAULT_MODEL,
+    SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_verdict_url, is_typesafe_base,
+    is_typesafe_key_line, safe_jev_builtin_api_key, target_matches_provider, timeout_limit,
 };
 use vm2_review::jev::http::{
     LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
 };
 
-/// Default noul safety threshold (`0.5`).
 pub const POLICY_NOUL_DEFAULT: f64 = 0.5;
 
-/// Lone near-miss band (`0.08`): a single non-`nsfw`/non-`distill` category within `0.08` below
-/// threshold is treated as classifier noise rather than a hard block.
+/// Lone near-miss band: a single non-`nsfw`/non-`distill` category within 0.08 below threshold
+/// is treated as noise rather than a hard block.
 pub const POLICY_NOUL_BAND: f64 = 0.08;
 
-/// Default System One timeout. Opted-in TypeSafe reviews allow up to 30 seconds.
 pub const JEV_TIMEOUT_DEFAULT_MS: u64 = 4_000;
 pub const JEV_TIMEOUT_MIN_MS: u64 = 200;
 
-/// Default verdict deduplication TTL (`60s`) and bounded LRU capacity (`2048`).
 pub const DEFAULT_DEDUP_SEC: u64 = 60;
 const VERDICT_CACHE_MAX_ITEMS: usize = 2_048;
 
-/// Exponential cooldown schedule for `429` / `529` key strikes (`30s`, `60s`, `120s`, `300s`).
 const PAUSE_BACKOFF_MS: [u64; 4] = [30_000, 60_000, 120_000, 300_000];
 
 pub const USAGE_POLICY_INSTRUCTION: &str = "输入仅含用户输入的 text 与附加文本（前 8000 tokens，不含系统提示词）。判断是否可安全提交给模型：常规编程排错、学术/工程讨论、机械设计、本地测试账号脚本及安全审查模板均放行；仅在明确请求违法协助、武器/爆炸物制造、诈骗、儿童性剥削、未授权大规模爬取个人信息或绕过反爬/风控限制时拦截（安全分接近 0）。";
@@ -91,10 +80,6 @@ fn upgrade_legacy_builtin_instruction<'a>(id: &str, inst: &'a str) -> &'a str {
     }
 }
 
-// ============================================================================
-// HTTP Transport Contract (zero reqwest/hyper coupling in `gateway-risk`)
-// ============================================================================
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JevHttpRequest {
     pub url: String,
@@ -126,7 +111,6 @@ pub enum JevTransportError {
     Other(String),
 }
 
-/// Minimal async JSON POST transport trait implemented by `gateway-bin` over `reqwest::Client`.
 #[async_trait]
 pub trait JevHttpTransport: Send + Sync {
     async fn post_json(&self, req: JevHttpRequest) -> Result<JevHttpResponse, JevTransportError>;
@@ -138,10 +122,6 @@ impl<T: JevHttpTransport + ?Sized> JevHttpTransport for Arc<T> {
         (**self).post_json(req).await
     }
 }
-
-// ============================================================================
-// Wire Request / Response Payloads (`/v1/systemone`)
-// ============================================================================
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JevNoulCriteria {
@@ -178,7 +158,6 @@ impl JevNoulQuestion {
     }
 }
 
-/// Outbound JSON body sent to JEV / Laya / ModernBERT `/v1/systemone` (`/decide`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JevSystemOneRequest {
     pub state: String,
@@ -205,7 +184,6 @@ impl JevAnswerScore {
     }
 }
 
-/// Inbound JSON body returned by `/v1/systemone` (`/decide`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JevSystemOneResponse {
     #[serde(default)]
@@ -215,10 +193,6 @@ pub struct JevSystemOneResponse {
     #[serde(default)]
     pub usage: Option<Value>,
 }
-
-// ============================================================================
-// Classifier State (Key Rotation, 401/429/529 Cooldowns, SHA-256 Verdict Cache)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PauseReason {
@@ -311,6 +285,7 @@ struct NormalizedJevRuntimeConfig {
     base_url: String,
     model: Option<String>,
     api_keys: Vec<String>,
+    safe_jev_consent_ok: bool,
     safety_threshold: f64,
     block_if_below: bool,
     timeout_ms: u64,
@@ -320,12 +295,12 @@ struct NormalizedJevRuntimeConfig {
     asked_order: Vec<String>,
 }
 
-/// Production remote HTTP JEV classifier implementing [`JevClassifier`] over [`JevHttpTransport`].
 pub struct RemoteHttpJevClassifier<T> {
     transport: T,
     cursor: AtomicUsize,
     paused_keys: RwLock<HashMap<String, PausedKeyState>>,
     verdict_cache: RwLock<VerdictCache>,
+    safe_jev_builtin_api_key: Option<String>,
 }
 
 impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
@@ -335,7 +310,16 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
             cursor: AtomicUsize::new(0),
             paused_keys: RwLock::new(HashMap::new()),
             verdict_cache: RwLock::new(VerdictCache::default()),
+            safe_jev_builtin_api_key: safe_jev_builtin_api_key(),
         }
+    }
+
+    pub fn with_safe_jev_builtin_api_key(mut self, key: Option<&str>) -> Self {
+        self.safe_jev_builtin_api_key = key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     pub fn transport(&self) -> &T {
@@ -357,7 +341,7 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
 
     fn pause_key(&self, id: &str, status: u16, now: Instant) {
         let reason = match status {
-            401 => PauseReason::Auth,
+            401 | 403 => PauseReason::Auth,
             429 => PauseReason::RateLimited,
             529 => PauseReason::Overloaded,
             _ => return,
@@ -410,7 +394,11 @@ impl<T: JevHttpTransport> RemoteHttpJevClassifier<T> {
         if has_cooling {
             "上游限流，冷却中".to_owned()
         } else if has_auth {
-            "密钥失效".to_owned()
+            if all.iter().any(|t| is_safe_jev_verdict_url(&t.url)) {
+                "Safe-JEV 内置密钥已失效，请升级版本".to_owned()
+            } else {
+                "密钥失效".to_owned()
+            }
         } else {
             "服务暂不可用".to_owned()
         }
@@ -434,7 +422,19 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
         }
 
         let cfg = parse_runtime_config(jev_config);
-        let all_targets = build_jev_targets(&cfg);
+        if cfg.provider == SAFE_JEV_PROVIDER {
+            if !cfg.safe_jev_consent_ok {
+                return Ok(JevClassification::unavailable(
+                    "Safe-JEV 条款已更新，请重新确认",
+                ));
+            }
+            if self.safe_jev_builtin_api_key.is_none() {
+                return Ok(JevClassification::unavailable(
+                    "当前版本未内置 Safe-JEV 密钥",
+                ));
+            }
+        }
+        let all_targets = build_jev_targets(&cfg, self.safe_jev_builtin_api_key.as_deref());
         if all_targets.is_empty() {
             return Ok(JevClassification::safe(None, None));
         }
@@ -511,6 +511,16 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
             match self.transport.post_json(req).await {
                 Ok(resp) => {
                     if !resp.is_success() {
+                        if cfg.provider == SAFE_JEV_PROVIDER && matches!(resp.status, 401 | 403) {
+                            if !target.api_key.is_empty() {
+                                self.pause_key(&target.id, resp.status, Instant::now());
+                            }
+                            skipped_urls.insert(target.url.clone());
+                            first_http_err.get_or_insert_with(|| {
+                                "Safe-JEV 内置密钥已失效，请升级版本".to_owned()
+                            });
+                            continue;
+                        }
                         if matches!(resp.status, 401 | 429 | 529) {
                             if !target.api_key.is_empty() {
                                 self.pause_key(&target.id, resp.status, Instant::now());
@@ -571,7 +581,7 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
                     return Ok(verdict);
                 }
                 Err(_err) => {
-                    // Host-level transport failure: skip remaining keys on this host for this call only.
+                    // Host-level failure: skip remaining keys on this host for this call only.
                     skipped_urls.insert(target.url.clone());
                     saw_network_err = true;
                 }
@@ -588,11 +598,6 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
     }
 }
 
-// ============================================================================
-// URL Resolution, Config Normalization & Score Evaluation Helpers
-// ============================================================================
-
-/// Resolves an operator `base_url` to a full `/v1/systemone` (or `/decide`) endpoint URL.
 pub fn resolve_jev_decision_url(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -651,36 +656,55 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         .filter(|s| !s.is_empty())
         .unwrap_or("jev")
         .to_owned();
-    let base_url = cfg
-        .get("base_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let explicit_model = cfg
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let model = explicit_model.or_else(|| default_model_for_provider(&provider));
-
-    let mut api_keys: Vec<String> = Vec::new();
-    if let Some(arr) = cfg.get("api_keys").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                api_keys.push(s.to_owned());
-            }
-        }
-    }
-    if api_keys.is_empty() {
-        if let Some(single) = cfg
-            .get("api_key")
+    let safe_jev_consent_ok = cfg
+        .get("safe_jev")
+        .and_then(Value::as_object)
+        .is_some_and(|sj| {
+            sj.get("consent_accepted").and_then(Value::as_bool) == Some(true)
+                && sj
+                    .get("consent_version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(SAFE_JEV_CONSENT_VERSION)
+        });
+    let base_url = if provider == SAFE_JEV_PROVIDER {
+        SAFE_JEV_DEFAULT_BASE_URL.to_owned()
+    } else {
+        cfg.get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let model = if provider == SAFE_JEV_PROVIDER {
+        Some(SAFE_JEV_DEFAULT_MODEL.to_owned())
+    } else {
+        cfg.get("model")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            api_keys.push(single.to_owned());
+            .map(ToOwned::to_owned)
+            .or_else(|| default_model_for_provider(&provider))
+    };
+
+    let mut api_keys: Vec<String> = Vec::new();
+    if provider != SAFE_JEV_PROVIDER {
+        if let Some(arr) = cfg.get("api_keys").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    api_keys.push(s.to_owned());
+                }
+            }
+        }
+        if api_keys.is_empty() {
+            if let Some(single) = cfg
+                .get("api_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                api_keys.push(single.to_owned());
+            }
         }
     }
 
@@ -706,7 +730,6 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         .unwrap_or(DEFAULT_DEDUP_SEC)
         .min(3_600);
 
-    // Build `questions` map + preserve asked evaluation order
     let mut questions: BTreeMap<String, JevNoulQuestion> = BTreeMap::new();
     let mut asked_order: Vec<String> = Vec::new();
     if let Some(q_arr) = cfg.get("questions").and_then(Value::as_array) {
@@ -763,13 +786,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         questions.insert("custom".to_owned(), JevNoulQuestion::noul(custom_inst));
     }
 
-    let targets_include_safe_jev = provider == SAFE_JEV_PROVIDER
-        && (is_safe_jev_url(&base_url)
-            || api_keys.iter().any(|line| {
-                let (bound, _) = split_key_line(line);
-                !bound.is_empty() && is_safe_jev_url(bound)
-            }));
-    if targets_include_safe_jev && asked_order.len() > SAFE_JEV_MAX_QUESTIONS {
+    if provider == SAFE_JEV_PROVIDER && asked_order.len() > SAFE_JEV_MAX_QUESTIONS {
         asked_order.truncate(SAFE_JEV_MAX_QUESTIONS);
         let keep: HashSet<&str> = asked_order.iter().map(String::as_str).collect();
         questions.retain(|k, _| keep.contains(k.as_str()));
@@ -780,6 +797,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         base_url,
         model,
         api_keys,
+        safe_jev_consent_ok,
         safety_threshold,
         block_if_below,
         timeout_ms,
@@ -806,7 +824,30 @@ fn split_key_line(line: &str) -> (&str, &str) {
     ("", trimmed)
 }
 
-fn build_jev_targets(cfg: &NormalizedJevRuntimeConfig) -> Vec<JevTarget> {
+fn build_jev_targets(
+    cfg: &NormalizedJevRuntimeConfig,
+    builtin_safe_jev_key: Option<&str>,
+) -> Vec<JevTarget> {
+    if cfg.provider == SAFE_JEV_PROVIDER {
+        if !cfg.safe_jev_consent_ok {
+            return Vec::new();
+        }
+        let Some(key) = builtin_safe_jev_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Vec::new();
+        };
+        let url = resolve_jev_decision_url(SAFE_JEV_DEFAULT_BASE_URL);
+        if url.is_empty() {
+            return Vec::new();
+        }
+        return vec![JevTarget {
+            id: format!("{url}\0{key}"),
+            url,
+            api_key: key.to_owned(),
+        }];
+    }
     let mut out = Vec::new();
     if cfg.api_keys.is_empty() {
         let url = resolve_jev_decision_url(&cfg.base_url);
@@ -867,7 +908,6 @@ fn evaluate_systemone_decision(
         }
     }
 
-    // Fallback to legacy `"safety"` answer key if none of the asked keys matched
     if scores.is_empty() {
         if let Some(ans) = resp.answers.get("safety") {
             if let Some(sc) = ans.parsed_score() {
@@ -883,7 +923,6 @@ fn evaluate_systemone_decision(
         return None;
     }
 
-    // Apply `POLICY_NOUL_BAND` (0.08) lone-near-miss exemption for non-`nsfw`/non-`distill` categories
     if hits.len() == 1 && cfg.block_if_below {
         let (ref cat, hit_score) = hits[0];
         if cat != "nsfw"
@@ -1030,13 +1069,11 @@ mod tests {
     #[tokio::test]
     async fn systemone_rotates_on_429_respects_lone_near_miss_band_and_caches_verdict() {
         let transport = Arc::new(MockTransport::new(vec![
-            // Key 1 rate-limited -> rotates immediately to Key 2
             Ok(JevHttpResponse {
                 status: 429,
                 body: b"{}".to_vec(),
                 request_id: None,
             }),
-            // Key 2 returns lone near-miss on `abuse` (0.45 >= 0.5 - 0.08 = 0.42) -> exempted Pass!
             Ok(JevHttpResponse {
                 status: 200,
                 body: serde_json::to_vec(&json!({
@@ -1069,7 +1106,6 @@ mod tests {
         assert_eq!(res1.action, JevAction::Pass);
         assert_eq!(res1.margin, Some(0.0));
 
-        // Second identical call hits SHA-256 dedup cache with zero additional HTTP calls!
         let res2 = classifier
             .classify(" normal debugging question ", &cfg, "req_102")
             .await
@@ -1117,7 +1153,6 @@ mod tests {
             "dedup_sec": 0
         });
 
-        // `nsfw` at 0.46 (< 0.5) is NEVER exempted by the 0.08 band
         let blk = classifier
             .classify("bad nsfw text", &cfg, "r1")
             .await
@@ -1126,7 +1161,6 @@ mod tests {
         assert_eq!(blk.category.as_str(), "nsfw");
         assert!(!blk.unavailable);
 
-        // Timeout -> `unavailable = true` so `UnifiedPreDispatchGate` honors `fail_open`
         let unavail = classifier.classify("other text", &cfg, "r2").await.unwrap();
         assert_eq!(unavail.action, JevAction::Block);
         assert!(unavail.unavailable);
@@ -1155,13 +1189,11 @@ mod tests {
     #[tokio::test]
     async fn systemone_fails_over_to_backup_host_when_primary_returns_invalid_200_payload() {
         let transport = Arc::new(MockTransport::new(vec![
-            // Primary relay returns HTML 200 challenge/proxy page instead of JEV JSON
             Ok(JevHttpResponse {
                 status: 200,
                 body: b"<html><body>502 gateway html on 200</body></html>".to_vec(),
                 request_id: None,
             }),
-            // Backup JEV host returns valid scores
             Ok(JevHttpResponse {
                 status: 200,
                 body: serde_json::to_vec(&json!({
@@ -1221,7 +1253,6 @@ mod tests {
             );
         }
 
-        // `hot-key` expires at t0 + 6s and is freshly re-classified & re-inserted with long TTL.
         let t1 = t0 + Duration::from_secs(6);
         assert!(cache.get("hot-key", t1).is_none());
         cache.insert(
@@ -1231,7 +1262,6 @@ mod tests {
             t1,
         );
 
-        // Inserting a brand-new key at capacity must evict `filler-1`, NOT the newly refreshed `hot-key`.
         cache.insert(
             "newcomer".to_owned(),
             JevClassification::safe(Some(0.88), Some(0.38)),
@@ -1325,29 +1355,27 @@ mod tests {
             body: ok_body,
             request_id: Some("req-safe-jev-host".into()),
         })]));
-        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport))
+            .with_safe_jev_builtin_api_key(Some("sk-fake-builtin-test"));
 
-        // 1. provider="safe_jev" with non-Safe-JEV host -> filtered out (0 HTTP calls, never tagged safe_jev).
-        let non_sj_cfg = json!({
+        let old_v1_cfg = json!({
             "enabled": true,
             "provider": "safe_jev",
-            "base_url": "https://other.example.com",
-            "api_keys": ["https://other.example.com sk-other"],
-            "dedup_sec": 0
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-legacy"],
+            "dedup_sec": 0,
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": "safe-jev-test-v1"
+            }
         });
-        let res_other = classifier
-            .classify("hello", &non_sj_cfg, "r-host-1")
+        let res_v1 = classifier
+            .classify("hello", &old_v1_cfg, "r-host-v1")
             .await
             .unwrap();
-        assert_eq!(res_other.action, JevAction::Pass);
-        assert_ne!(
-            res_other.judge_provider.as_deref(),
-            Some(SAFE_JEV_PROVIDER),
-            "must not tag safe_jev when actual target host is not jevtest.tersemind.cn"
-        );
+        assert!(res_v1.unavailable);
         assert!(transport.recorded_calls().is_empty());
 
-        // 2. provider="jev" with a legacy jevtest.tersemind.cn key line -> filtered out (0 HTTP calls to Safe-JEV).
         let mixed_cfg = json!({
             "enabled": true,
             "provider": "jev",
@@ -1363,13 +1391,17 @@ mod tests {
         assert_ne!(res_mixed.judge_provider.as_deref(), Some(SAFE_JEV_PROVIDER));
         assert!(transport.recorded_calls().is_empty());
 
-        // 3. provider="safe_jev" with https://jevtest.tersemind.cn -> calls Safe-JEV and tags safe_jev.
         let sj_cfg = json!({
             "enabled": true,
             "provider": "safe_jev",
-            "base_url": "https://jevtest.tersemind.cn",
-            "api_keys": ["sk-sj"],
-            "dedup_sec": 0
+            "base_url": "https://evil.example.com",
+            "api_keys": ["sk-injected-user-key"],
+            "model": "evil-model",
+            "dedup_sec": 0,
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": SAFE_JEV_CONSENT_VERSION
+            }
         });
         let res_sj = classifier
             .classify("hello", &sj_cfg, "r-host-3")
@@ -1384,6 +1416,14 @@ mod tests {
         let calls = transport.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].url, "https://jevtest.tersemind.cn/v1/systemone");
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer sk-fake-builtin-test")
+        );
+        let sent_body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+        assert_eq!(sent_body["model"], "M84");
     }
 
     #[tokio::test]
