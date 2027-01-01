@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.292 — 2027-01-02
+
+### 问题修复
+
+- 修复 SIWC 合并工具声明时遗漏 `role` 导致上游返回 `400 Missing required parameter: 'input[n].role'` 的问题。合并客户端的 `additional_tools` 或转换顶层 `tools` 时，网关会在生成的 `additional_tools` 项上设置 `role: "developer"`。
+
 ## 2.0.291 — 2027-01-02
 
 ### 问题修复

@@ -259,6 +259,7 @@ fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
                 insert_at,
                 serde_json::json!({
                     "type": "additional_tools",
+                    "role": "developer",
                     "tools": client_additional_tools,
                 }),
             );
@@ -2290,6 +2291,7 @@ mod siwc_capability_tests {
         assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
         assert_eq!(body["input"].as_array().unwrap().len(), 4);
         assert_eq!(body["input"][1]["type"], "additional_tools");
+        assert_eq!(body["input"][1]["role"], "developer");
         assert_eq!(body["input"][1]["tools"][0]["name"], "existing");
         assert_eq!(body["input"][1]["tools"][1]["name"], "lookup");
         assert_eq!(body["input"][1]["tools"][2]["name"], "shell");
@@ -2316,7 +2318,7 @@ mod siwc_capability_tests {
             "input": [
                 { "type": "message", "role": "developer", "content": "stable context" },
                 { "type": "message", "role": "user", "content": "old turn" },
-                { "type": "additional_tools", "tools": [{ "type": "custom", "name": "client_shell" }] },
+                { "type": "additional_tools", "role": "developer", "tools": [{ "type": "custom", "name": "client_shell" }] },
                 { "type": "message", "role": "user", "content": "new turn" }
             ],
             "tools": [{ "type": "function", "name": "lookup", "parameters": { "type": "object" } }],
@@ -2328,6 +2330,7 @@ mod siwc_capability_tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "developer");
         assert_eq!(input[1]["type"], "additional_tools");
+        assert_eq!(input[1]["role"], "developer");
         assert_eq!(input[1]["tools"][0]["name"], "client_shell");
         assert_eq!(input[1]["tools"][1]["name"], "lookup");
         assert_eq!(input[2]["role"], "user");

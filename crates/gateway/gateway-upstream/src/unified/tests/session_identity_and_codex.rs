@@ -2715,7 +2715,7 @@ async fn spawn_siwc_responses_proxy(
                         item.get("role").and_then(Value::as_str) == Some("system")
                             || (item.get("type").and_then(Value::as_str)
                                 == Some("additional_tools")
-                                && item.get("tools").and_then(Value::as_array).is_none())
+                                && (item["role"] != "developer" || !item["tools"].is_array()))
                     })
                 });
             if invalid_top_level_tool || invalid_input_shape {
